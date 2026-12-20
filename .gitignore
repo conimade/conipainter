@@ -1,0 +1,33 @@
+# --- Gradle / Android ---
+.gradle/
+.kotlin/
+build/
+**/build/
+local.properties
+*.iml
+.idea/
+.cxx/
+.externalNativeBuild/
+captures/
+
+# Generated Rust core library copied into the app source set by buildRustCore
+app/src/main/jniLibs/
+
+# --- Rust ---
+core/target/
+**/*.rs.bk
+
+# --- Crash / JVM logs ---
+hs_err_pid*.log
+replay_pid*.log
+*.hprof
+
+# --- Signing / secrets ---
+*.jks
+*.keystore
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+*.swp
+*~

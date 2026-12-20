@@ -1,0 +1,62 @@
+package com.conipainter.app.engine
+
+import android.content.ContentValues
+import android.content.Context
+import android.os.Environment
+import android.provider.MediaStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Exports the composited canvas to the system gallery:
+ * Rust encodes a lossless PNG into the app cache, then the Kotlin layer copies
+ * it into MediaStore (Pictures/ConiPainter) so no storage permission is needed
+ * on Android 10+.
+ */
+object GalleryExport {
+    const val MIN_FREE_BYTES = 20L * 1024L * 1024L
+
+    /**
+     * Runs on IO. Returns the toast text to show, or null when the engine has
+     * already reported a failure through its message channel.
+     */
+    suspend fun exportPng(context: Context, controller: EngineController): String? = withContext(Dispatchers.IO) {
+        val tmp = File(context.cacheDir, "coni_export_${System.currentTimeMillis()}.png")
+        try {
+            val ok = ConiPainterJNI.nativeExportPng(tmp.absolutePath)
+            if (!ok) return@withContext null
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, "ConiPainter_$stamp.png")
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + File.separator + "ConiPainter")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return@withContext "导出失败：无法在相册中创建文件"
+            try {
+                val wrote = resolver.openOutputStream(uri)?.use { out ->
+                    tmp.inputStream().use { input -> input.copyTo(out) }
+                    true
+                } ?: false
+                if (!wrote) throw IOException("无法写入相册")
+                val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+                resolver.update(uri, done, null, null)
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                return@withContext "导出失败：${e.message ?: "写入相册异常"}"
+            }
+            "已导出 PNG 到相册 Pictures/ConiPainter"
+        } catch (e: Exception) {
+            "导出失败：${e.message ?: "未知错误"}"
+        } finally {
+            tmp.delete()
+        }
+    }
+}

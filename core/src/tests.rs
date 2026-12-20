@@ -1,0 +1,423 @@
+use crate::brush::{diameter_for, pressure_factor, StrokePoint, Tool};
+use crate::document::{Document, MAX_DRAW_LAYERS, PAPER_CREAM, PAPER_WHITE};
+use crate::history::MAX_UNDO_STEPS;
+use crate::project;
+use crate::viewport::{Viewport, MAX_ZOOM, MIN_ZOOM};
+use std::sync::Arc;
+
+fn dab_doc(doc: &mut Document, x: f32, y: f32) -> bool {
+    let p = StrokePoint { x, y, pressure: 1.0 };
+    let first = doc.begin_stroke(Tool::Brush, 40.0, 1.0, 0xFFFF0000, p).expect("begin");
+    let _ = first;
+    let mut ok = true;
+    for i in 1..6 {
+        doc.stroke_to(StrokePoint { x: x + i as f32 * 8.0, y, pressure: 1.0 });
+    }
+    ok &= doc.end_stroke().is_some();
+    ok
+}
+
+#[test]
+fn default_document_is_dual_layer() {
+    let doc = Document::new(2048, 2048, PAPER_WHITE);
+    assert_eq!(doc.layers.len(), 2);
+    assert!(doc.layers[0].is_background);
+    assert!(doc.layers[0].is_locked);
+    assert_eq!(doc.layers[0].solid_color, PAPER_WHITE);
+    assert_eq!(doc.layers[1].name, "图层 1");
+    assert!(!doc.layers[1].is_background);
+    assert_eq!(doc.active_layer_id, doc.layers[1].id);
+    assert_eq!(doc.tile_cols(), 8);
+    assert_eq!(doc.tile_rows(), 8);
+}
+
+#[test]
+fn pressure_mapping_matches_spec() {
+    assert!((pressure_factor(0.0) - 0.2).abs() < 1e-6);
+    assert!((pressure_factor(1.0) - 1.0).abs() < 1e-6);
+    assert!((pressure_factor(0.5) - 0.6).abs() < 1e-6);
+    assert!((diameter_for(100.0, 0.5) - 60.0).abs() < 1e-4);
+    assert!((diameter_for(1000.0, 1.0) - 200.0).abs() < 1e-4);
+}
+
+#[test]
+fn stroke_is_sparse_and_cow_undo_redo_works() {
+    let mut doc = Document::new(2048, 2048, PAPER_WHITE);
+    // Paint a short line crossing x=256 tile boundary.
+    assert!(dab_doc(&mut doc, 230.0, 100.0));
+    assert_eq!(doc.history.undo_depth(), 1);
+    let tiles: Vec<_> = doc.layers[1].tiles.keys().cloned().collect();
+    assert!(!tiles.is_empty());
+    // A short horizontal stroke far from other tiles touches only 1-2 tiles.
+    assert!(tiles.len() <= 2, "expected sparse tiles, got {:?}", tiles);
+    assert!(doc.layers[1].tiles.values().all(|t| !t.is_empty()));
+
+    let snapshot_before = doc.layers[1].tiles.clone();
+    // Second stroke in the exact same tiles must trigger Arc::make_mut COW.
+    assert!(dab_doc(&mut doc, 235.0, 100.0));
+    let mut cloned = false;
+    for (coord, before_arc) in &snapshot_before {
+        if let Some(after_arc) = doc.layers[1].tiles.get(coord) {
+            if !Arc::ptr_eq(before_arc, after_arc) {
+                cloned = true;
+            }
+        }
+    }
+    assert!(cloned, "second stroke must clone shared tiles instead of mutating snapshots");
+
+    // Undo second stroke -> Arc pointers equal to the first snapshot again.
+    assert!(doc.undo());
+    for (coord, before_arc) in &snapshot_before {
+        assert!(Arc::ptr_eq(before_arc, &doc.layers[1].tiles[coord]));
+    }
+    // Undo first stroke -> tiles removed.
+    assert!(doc.undo());
+    assert!(doc.layers[1].tiles.is_empty());
+    assert!(!doc.undo());
+    // Redo both strokes.
+    assert!(doc.redo());
+    assert!(!doc.layers[1].tiles.is_empty());
+    assert!(doc.redo());
+    for (coord, before_arc) in &snapshot_before {
+        assert!(!Arc::ptr_eq(before_arc, &doc.layers[1].tiles[coord]));
+    }
+    assert!(!doc.redo());
+}
+
+#[test]
+fn undo_stack_is_capped_at_20_steps() {
+    let mut doc = Document::new(1024, 1024, PAPER_WHITE);
+    for i in 0..25 {
+        let p = StrokePoint { x: 50.0 + i as f32 * 30.0, y: 50.0, pressure: 1.0 };
+        doc.begin_stroke(Tool::Brush, 10.0, 1.0, 0xFF112233, p).unwrap();
+        assert!(doc.end_stroke().is_some());
+    }
+    assert_eq!(doc.history.undo_depth(), MAX_UNDO_STEPS);
+    let mut undone = 0;
+    while doc.undo() {
+        undone += 1;
+    }
+    assert_eq!(undone, MAX_UNDO_STEPS);
+    // 5 oldest strokes are no longer undoable.
+    assert!(doc.layers[1].tiles.values().any(|t| !t.is_empty()));
+
+    doc.trim_history();
+    let mut doc2 = Document::new(1024, 1024, PAPER_WHITE);
+    for i in 0..20 {
+        let p = StrokePoint { x: 50.0 + i as f32 * 30.0, y: 50.0, pressure: 1.0 };
+        doc2.begin_stroke(Tool::Brush, 10.0, 1.0, 0xFF112233, p).unwrap();
+        doc2.end_stroke().unwrap();
+    }
+    doc2.trim_history();
+    assert_eq!(doc2.history.undo_depth(), 10);
+}
+
+#[test]
+fn eraser_uses_dst_out() {
+    let mut doc = Document::new(512, 512, PAPER_WHITE);
+    // Opaque red dab at (128,128).
+    let p = StrokePoint { x: 128.0, y: 128.0, pressure: 1.0 };
+    doc.begin_stroke(Tool::Brush, 60.0, 1.0, 0xFFFF0000, p).unwrap();
+    doc.end_stroke().unwrap();
+    let center_pixel = |doc: &Document| -> [u8; 4] {
+        let tile = &doc.layers[1].tiles[&crate::tile::TileCoord::new(0, 0)].pixels;
+        let off = (128 * 256 + 128) * 4;
+        [tile[off], tile[off + 1], tile[off + 2], tile[off + 3]]
+    };
+    assert_eq!(center_pixel(&doc), [255, 0, 0, 255]);
+
+    // Erase the center.
+    doc.begin_stroke(Tool::Eraser, 30.0, 1.0, 0xFF000000, p).unwrap();
+    doc.end_stroke().unwrap();
+    assert_eq!(center_pixel(&doc), [0, 0, 0, 0]);
+    // A pixel inside the red disc but outside the eraser remains.
+    let tile = &doc.layers[1].tiles[&crate::tile::TileCoord::new(0, 0)].pixels;
+    let off = (128 * 256 + 155) * 4;
+    assert_eq!(&tile[off..off + 4], &[255, 0, 0, 255]);
+    // Undo eraser restores red.
+    doc.undo();
+    assert_eq!(center_pixel(&doc), [255, 0, 0, 255]);
+}
+
+#[test]
+fn locked_background_and_hidden_layer_reject_strokes() {
+    let mut doc = Document::new(512, 512, PAPER_WHITE);
+    let bg_id = doc.layers[0].id;
+    assert!(!doc.select_layer(bg_id));
+    // Force active id to background to test the paint guard.
+    doc.active_layer_id = bg_id;
+    let p = StrokePoint { x: 10.0, y: 10.0, pressure: 1.0 };
+    assert!(doc.begin_stroke(Tool::Brush, 10.0, 1.0, 0xFF000000, p).is_err());
+
+    let layer1 = doc.layers[1].id;
+    doc.active_layer_id = layer1;
+    doc.set_layer_visibility(layer1, false);
+    assert!(doc.begin_stroke(Tool::Brush, 10.0, 1.0, 0xFF000000, p).is_err());
+    doc.set_layer_visibility(layer1, true);
+    assert!(doc.begin_stroke(Tool::Brush, 10.0, 1.0, 0xFF000000, p).is_ok());
+    doc.cancel_stroke();
+    assert!(doc.layers[1].tiles.is_empty());
+}
+
+#[test]
+fn layer_management_and_undo() {
+    let mut doc = Document::new(512, 512, PAPER_WHITE);
+    let bg_id = doc.layers[0].id;
+    let first_id = doc.layers[1].id;
+    assert!(!doc.delete_layer(bg_id));
+    assert!(!doc.delete_layer(first_id), "last paint layer must stay");
+
+    let mut ids = vec![first_id];
+    for _ in 0..(MAX_DRAW_LAYERS - 1) {
+        let id = doc.add_layer().expect("add layer within limit");
+        ids.push(id);
+    }
+    assert_eq!(doc.draw_layer_count(), MAX_DRAW_LAYERS);
+    assert!(doc.add_layer().is_none());
+    assert_eq!(doc.active_layer_id, *ids.last().unwrap());
+    let top = doc.layers.last().unwrap().clone();
+    assert_eq!(top.name, format!("图层 {}", MAX_DRAW_LAYERS));
+
+    // Delete the top layer, then undo/redo.
+    assert!(doc.delete_layer(top.id));
+    assert_eq!(doc.draw_layer_count(), MAX_DRAW_LAYERS - 1);
+    assert!(doc.undo());
+    assert_eq!(doc.draw_layer_count(), MAX_DRAW_LAYERS);
+    assert_eq!(doc.layers.last().unwrap().id, top.id);
+    assert!(doc.redo());
+    assert_eq!(doc.draw_layer_count(), MAX_DRAW_LAYERS - 1);
+
+    // Undo LayerAdded restores count.
+    assert!(doc.undo()); // undo delete
+    assert!(doc.undo()); // undo last add
+    assert_eq!(doc.draw_layer_count(), MAX_DRAW_LAYERS - 1);
+
+    // Opacity single-step undo/redo.
+    doc.set_layer_opacity(first_id, 0.4);
+    let entry = doc.layer(first_id).unwrap().opacity;
+    assert!((entry - 0.4).abs() < 1e-5);
+    assert!(doc.undo());
+    assert!((doc.layer(first_id).unwrap().opacity - 1.0).abs() < 1e-6);
+    assert!(doc.redo());
+    assert!((doc.layer(first_id).unwrap().opacity - 0.4).abs() < 1e-5);
+
+    // Gesture-coalesced opacity drag -> exactly one undo step.
+    let depth_before = doc.history.undo_depth();
+    doc.set_layer_opacity_live(first_id, 0.8);
+    doc.set_layer_opacity_live(first_id, 0.6);
+    doc.set_layer_opacity_live(first_id, 0.3);
+    assert!(doc.commit_layer_opacity(first_id, 0.4));
+    assert_eq!(doc.history.undo_depth(), depth_before + 1);
+    assert!(doc.undo());
+    assert!((doc.layer(first_id).unwrap().opacity - 0.4).abs() < 1e-5);
+}
+
+#[test]
+fn composite_respects_visibility_opacity_and_paper_color() {
+    let mut doc = Document::new(256, 256, PAPER_WHITE);
+    let bg_id = doc.layers[0].id;
+    doc.set_background_color(PAPER_CREAM);
+    let p = StrokePoint { x: 128.0, y: 128.0, pressure: 1.0 };
+    doc.begin_stroke(Tool::Brush, 100.0, 1.0, 0xFF0000FF, p).unwrap();
+    doc.end_stroke().unwrap();
+    let layer_id = doc.active_layer_id;
+    doc.set_layer_opacity(layer_id, 0.5);
+
+    let rgba = doc.composite_rgba();
+    let center = (128 * 256 + 128) * 4;
+    // Blue 50% over cream paper.
+    let cream = [0xF5u8, 0xEB, 0xD3];
+    let expect_r = ((cream[0] as f32 * 0.5) + 0.5) as u8;
+    assert!((rgba[center] as i32 - expect_r as i32).abs() <= 1);
+    assert!((rgba[center + 2] as i32 - ((0x80 + 0x40) / 2 * 1 + 0x69 * 0)).abs() > 20);
+    assert_eq!(rgba[center + 3], 255);
+    // Unpainted corner is paper color.
+    assert_eq!(&rgba[0..3], &cream);
+
+    doc.set_layer_visibility(layer_id, false);
+    let rgba2 = doc.composite_rgba();
+    assert_eq!(&rgba2[center..center + 3], &cream);
+
+    // Hide background -> transparent output.
+    doc.set_layer_visibility(bg_id, false);
+    let mut doc3 = Document::new(256, 256, PAPER_WHITE);
+    doc3.set_layer_visibility(bg_id, false);
+    let rgba3 = doc3.composite_rgba();
+    assert_eq!(rgba3[3], 0);
+}
+
+#[test]
+fn project_roundtrip_and_autosave_atomic_write() {
+    let mut doc = Document::new(2048, 2048, PAPER_WHITE);
+    doc.set_background_color(PAPER_CREAM);
+    dab_doc(&mut doc, 300.0, 300.0);
+    let first_layer = doc.active_layer_id;
+    let second = doc.add_layer().unwrap();
+    dab_doc(&mut doc, 1500.0, 1700.0);
+    doc.set_layer_opacity(second, 0.65);
+    doc.set_layer_visibility(first_layer, true);
+    doc.set_layer_opacity(first_layer, 0.9);
+
+    let dir = std::env::temp_dir().join(format!("conipainter_test_{}", std::process::id()));
+    let path = dir.join("roundtrip.coniproj");
+    let _ = std::fs::remove_dir_all(&dir);
+    project::save_project(&path, &doc).unwrap();
+    assert!(!dir.join("roundtrip.coniproj.tmp").exists());
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..4], b"CONI");
+    assert!(bytes.len() < 2_000_000, "lz4 compressed project too large: {}", bytes.len());
+
+    let loaded = project::load_project(&path).unwrap();
+    assert_eq!(loaded.width, 2048);
+    assert_eq!(loaded.layers.len(), doc.layers.len());
+    assert_eq!(loaded.active_layer_id, doc.active_layer_id);
+    assert_eq!(loaded.layers[0].solid_color, PAPER_CREAM);
+    assert_eq!(loaded.bg_color, PAPER_CREAM);
+    assert!(loaded.history.undo_depth() == 0);
+    assert!((loaded.layer(second).unwrap().opacity - 0.65).abs() < 1e-5);
+    for (a, b) in doc.layers.iter().zip(loaded.layers.iter()) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.tiles.len(), b.tiles.len());
+        for (coord, arc) in &a.tiles {
+            assert_eq!(&arc.pixels[..], &b.tiles[coord].pixels[..]);
+        }
+    }
+    assert_eq!(doc.composite_rgba(), loaded.composite_rgba());
+
+    // Corrupt file must fail cleanly without panicking.
+    let bad = dir.join("bad.coniproj");
+    std::fs::write(&bad, b"NOTCONI").unwrap();
+    assert!(project::load_project(&bad).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn png_export_is_lossless_rgba() {
+    let mut doc = Document::new(256, 256, PAPER_WHITE);
+    let p = StrokePoint { x: 64.0, y: 64.0, pressure: 1.0 };
+    doc.begin_stroke(Tool::Brush, 80.0, 1.0, 0xFFFF8800, p).unwrap();
+    doc.end_stroke().unwrap();
+    let dir = std::env::temp_dir().join(format!("conipainter_png_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("out.png");
+    project::export_png(&path, &doc).unwrap();
+
+    let decoder = png::Decoder::new(std::fs::File::open(&path).unwrap());
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height), (256, 256));
+    let off = (64 * 256 + 64) * 4;
+    assert_eq!(&buf[off..off + 4], &[255, 136, 0, 255]);
+    let off0 = 0;
+    assert_eq!(&buf[off0..off0 + 4], &[255, 255, 255, 255]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn viewport_fit_zoom_pan_and_mvp() {
+    let mut vp = Viewport::default();
+    vp.set_size(1080.0, 2340.0, 2048, 2048);
+    // Fit uses smaller dimension with >= 8% margin per side.
+    let fit = vp.fit_scale(2048, 2048);
+    assert!((fit - 1080.0 * 0.84 / 2048.0).abs() < 1e-5);
+    let canvas_px = 2048.0 * fit;
+    assert!(canvas_px <= 1080.0 * 0.84 + 0.01);
+
+    // Screen <-> canvas roundtrip.
+    let (cx, cy) = vp.screen_to_canvas(540.0, 1170.0, 2048, 2048);
+    assert!((cx - 1024.0).abs() < 1e-3 && (cy - 1024.0).abs() < 1e-3);
+    let (sx, sy) = vp.canvas_to_screen(1024.0, 1024.0, 2048, 2048);
+    assert!((sx - 540.0).abs() < 1e-3 && (sy - 1170.0).abs() < 1e-3);
+
+    // Zoom clamp.
+    vp.set_transform(999.0, 0.0, 0.0, 2048, 2048);
+    assert_eq!(vp.zoom, MAX_ZOOM);
+    vp.set_transform(0.0001, 0.0, 0.0, 2048, 2048);
+    assert_eq!(vp.zoom, MIN_ZOOM);
+    vp.set_transform(2.0, 0.0, 0.0, 2048, 2048);
+
+    // MVP maps canvas center to NDC origin and corners inside [-1, 1] at fit.
+    vp.reset();
+    let m = vp.mvp(2048, 2048);
+    let center = m * glam::Vec4::new(1024.0, 1024.0, 0.0, 1.0);
+    assert!(center.x.abs() < 1e-4 && center.y.abs() < 1e-4);
+    let top_left = m * glam::Vec4::new(0.0, 0.0, 0.0, 1.0);
+    assert!(top_left.x.abs() <= 0.92 && top_left.y.abs() <= 0.92);
+    assert!(top_left.x < -0.5 && top_left.y > 0.0); // top-left canvas -> negative x, positive y
+
+    // Pan clamp keeps at least 15% of canvas visible.
+    vp.set_transform(2.0, 99999.0, -99999.0, 2048, 2048);
+    let eff = vp.eff_scale(2048, 2048);
+    let cw = 2048.0 * eff;
+    let limit_x = 1080.0 * 0.5 + 0.35 * cw;
+    assert!((vp.pan_x - limit_x).abs() < 1e-2);
+    let (left, _) = vp.canvas_to_screen(0.0, 0.0, 2048, 2048);
+    assert!(left < 1080.0 - 0.15 * cw + 0.01);
+}
+
+#[test]
+fn stroke_catmull_rom_and_pressure_affect_diameter() {
+    let mut doc = Document::new(512, 512, PAPER_WHITE);
+    let layer_id = doc.active_layer_id;
+    let p = StrokePoint { x: 100.0, y: 100.0, pressure: 0.2 };
+    doc.begin_stroke(Tool::Brush, 100.0, 1.0, 0xFF000000, p).unwrap();
+    // At 20% pressure diameter is 20% base + mapping 20% -> 100 * (0.2 + 0.8*0.2) = 36 px.
+    let tile = &doc.layers[layer_id as usize - 1].tiles[&crate::tile::TileCoord::new(0, 0)].pixels;
+    let span = (60..140).filter(|&y| tile[(y * 256 + 100) * 4 + 3] > 0).count();
+    assert!((30..=44).contains(&span), "pressure-20% stroke span was {}", span);
+    // Moving with full pressure along a curve paints a continuous line.
+    for i in 1..=20 {
+        doc.stroke_to(StrokePoint {
+            x: 100.0 + i as f32 * 6.0,
+            y: 100.0 + (i as f32 * 0.6).sin() * 18.0,
+            pressure: 1.0,
+        });
+    }
+    assert!(doc.end_stroke().is_some());
+    assert!(doc.layers[layer_id as usize - 1].tiles.len() >= 1);
+}
+
+#[test]
+fn stroke_opacity_is_applied_once_per_stroke() {
+    let mut doc = Document::new(512, 512, PAPER_WHITE);
+    let check = |doc: &Document, x: i32, y: i32| -> [u8; 4] {
+        let coord = crate::tile::TileCoord::new(x / 256, y / 256);
+        let off = (((y % 256) * 256 + (x % 256)) * 4) as usize;
+        let t = &doc.layers[1].tiles[&coord].pixels;
+        [t[off], t[off + 1], t[off + 2], t[off + 3]]
+    };
+
+    // 50% red stroke: overlapping dabs along 12%-diameter spacing must not
+    // accumulate past 50% alpha inside the stroke body.
+    doc.begin_stroke(Tool::Brush, 40.0, 0.5, 0xFFFF0000, StrokePoint { x: 80.0, y: 80.0, pressure: 1.0 })
+        .unwrap();
+    for i in 1..=30 {
+        doc.stroke_to(StrokePoint { x: 80.0 + i as f32 * 8.0, y: 80.0 + i as f32 * 4.0, pressure: 1.0 });
+    }
+    doc.end_stroke().unwrap();
+    assert_eq!(check(&doc, 200, 140), [128, 0, 0, 128]);
+
+    // A second 50% stroke over the first builds 50% -> 75% (source-over).
+    doc.begin_stroke(Tool::Brush, 40.0, 0.5, 0xFFFF0000, StrokePoint { x: 80.0, y: 140.0, pressure: 1.0 })
+        .unwrap();
+    for i in 1..=30 {
+        doc.stroke_to(StrokePoint { x: 80.0 + i as f32 * 8.0, y: 140.0, pressure: 1.0 });
+    }
+    doc.end_stroke().unwrap();
+    assert_eq!(check(&doc, 200, 140), [192, 0, 0, 192]);
+
+    // 50% eraser halves alpha once (DstOut with stroke opacity) rather than
+    // erasing completely through overlap accumulation.
+    doc.begin_stroke(Tool::Eraser, 60.0, 0.5, 0xFF000000, StrokePoint { x: 160.0, y: 140.0, pressure: 1.0 })
+        .unwrap();
+    for i in 1..=15 {
+        doc.stroke_to(StrokePoint { x: 160.0 + i as f32 * 4.0, y: 140.0, pressure: 1.0 });
+    }
+    doc.end_stroke().unwrap();
+    assert_eq!(check(&doc, 200, 140), [96, 0, 0, 96]);
+
+    // Undo restores the exact pre-eraser pixels.
+    assert!(doc.undo());
+    assert_eq!(check(&doc, 200, 140), [192, 0, 0, 192]);
+}

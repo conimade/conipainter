@@ -1,0 +1,893 @@
+use crate::brush::{StrokePoint, Tool};
+use crate::document::{Document, MAX_DRAW_LAYERS};
+use crate::project::{self, ProjectFileV1};
+use crate::tile::TileCoord;
+use crate::viewport::Viewport;
+#[cfg(target_os = "android")]
+use crate::renderer::Renderer;
+use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use parking_lot::Mutex;
+use serde::Serialize;
+use std::collections::HashSet;
+#[cfg(target_os = "android")]
+use std::ffi::c_void;
+use std::path::PathBuf;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+const AUTOSAVE_FILE: &str = "autosave.coniproj";
+
+pub enum EngineCmd {
+    SurfaceCreated { window: usize },
+    SurfaceDestroyed { reply: Sender<()> },
+    SurfaceChanged { width: i32, height: i32 },
+    Vsync,
+    Touch { action: u8, x: f32, y: f32, pressure: f32, timestamp_ms: u64 },
+    UpdateViewport { zoom: f32, pan_x: f32, pan_y: f32 },
+    ResetViewport,
+    SetToolType(u8),
+    SetBrushParams { size: f32, opacity: f32, argb: u32 },
+    AddLayer { reply: Sender<i32> },
+    DeleteLayer { id: u32, reply: Sender<bool> },
+    SelectLayer { id: u32 },
+    SetLayerVisibility { id: u32, visible: bool },
+    BeginLayerOpacity { id: u32 },
+    SetLayerOpacity { id: u32, opacity: f32 },
+    EndLayerOpacity,
+    SetBackgroundColor(u32),
+    Undo { reply: Sender<bool> },
+    Redo { reply: Sender<bool> },
+    SaveProject { path: String, reply: Sender<bool> },
+    LoadProject { path: String, reply: Sender<bool> },
+    ExportPng { path: String, reply: Sender<bool> },
+    FlushAutosave { reply: Sender<bool> },
+    TrimMemory { level: i32 },
+    QueryState { reply: Sender<String> },
+    AutosaveFinished(Result<(), String>),
+    Shutdown { reply: Sender<()> },
+}
+
+enum SaverMsg {
+    Save {
+        path: PathBuf,
+        project: ProjectFileV1,
+        notify: bool,
+        reply: Option<Sender<Result<(), String>>>,
+    },
+    Shutdown,
+}
+
+struct EngineHandle {
+    tx: Sender<EngineCmd>,
+    join: Option<JoinHandle<()>>,
+}
+
+static ENGINE: Mutex<Option<EngineHandle>> = Mutex::new(None);
+static STORAGE_DIR: Mutex<Option<String>> = Mutex::new(None);
+
+struct EngineConfig {
+    width: u32,
+    height: u32,
+    bg_color: u32,
+    storage_dir: Option<String>,
+}
+
+pub fn set_storage_dir(dir: String) {
+    *STORAGE_DIR.lock() = Some(dir);
+}
+
+pub fn start_engine(width: i32, height: i32, bg_color: u32) {
+    shutdown_engine();
+    let storage_dir = STORAGE_DIR.lock().clone();
+    let config = EngineConfig {
+        width: width.clamp(64, 4096) as u32,
+        height: height.clamp(64, 4096) as u32,
+        bg_color,
+        storage_dir,
+    };
+    let (tx, rx) = unbounded::<EngineCmd>();
+    let cmd_tx = tx.clone();
+    let join = thread::Builder::new()
+        .name("coni-render".to_string())
+        .spawn(move || render_thread_main(rx, cmd_tx, config))
+        .ok();
+    let mut guard = ENGINE.lock();
+    *guard = join.map(|join| EngineHandle { tx, join: Some(join) });
+}
+
+pub fn shutdown_engine() {
+    let handle = { ENGINE.lock().take() };
+    if let Some(mut handle) = handle {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded::<()>(1);
+        if handle.tx.send(EngineCmd::Shutdown { reply: reply_tx }).is_ok() {
+            let _ = reply_rx.recv_timeout(Duration::from_secs(5));
+        }
+        if let Some(join) = handle.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+pub fn send_cmd(cmd: EngineCmd) -> bool {
+    let tx = { ENGINE.lock().as_ref().map(|h| h.tx.clone()) };
+    match tx {
+        Some(tx) => tx.send(cmd).is_ok(),
+        None => false,
+    }
+}
+
+/// Sends a command and waits for its reply (used by synchronous JNI calls).
+pub fn send_sync<T>(build: impl FnOnce(Sender<T>) -> EngineCmd) -> Option<T> {
+    let tx = { ENGINE.lock().as_ref().map(|h| h.tx.clone()) }?;
+    let (reply_tx, reply_rx) = crossbeam_channel::bounded::<T>(1);
+    tx.send(build(reply_tx)).ok()?;
+    reply_rx.recv_timeout(Duration::from_secs(8)).ok()
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct UiMessage {
+    seq: u64,
+    text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LayerUi {
+    id: u32,
+    name: String,
+    is_visible: bool,
+    is_locked: bool,
+    opacity: f32,
+    solid_color: u32,
+    is_background: bool,
+    selected: bool,
+    tile_count: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UiSnapshot {
+    canvas_width: u32,
+    canvas_height: u32,
+    tool: u8,
+    brush_size: f32,
+    brush_opacity: f32,
+    eraser_size: f32,
+    eraser_opacity: f32,
+    active_size: f32,
+    active_opacity: f32,
+    color_argb: u32,
+    /// Panel order: top layer first, background paper last.
+    layers: Vec<LayerUi>,
+    active_layer_id: u32,
+    can_undo: bool,
+    can_redo: bool,
+    undo_depth: usize,
+    redo_depth: usize,
+    zoom: f32,
+    eff_scale: f32,
+    pan_x: f32,
+    pan_y: f32,
+    view_w: f32,
+    view_h: f32,
+    saved_seq: u64,
+    last_save_ok: bool,
+    messages: Vec<UiMessage>,
+    max_draw_layers: usize,
+    draw_layer_count: usize,
+}
+
+struct EngineState {
+    doc: Document,
+    viewport: Viewport,
+    tool: Tool,
+    brush_size: f32,
+    brush_opacity: f32,
+    eraser_size: f32,
+    eraser_opacity: f32,
+    color_argb: u32,
+    #[cfg(target_os = "android")]
+    renderer: Option<Renderer>,
+    dirty_tiles: HashSet<(u32, TileCoord)>,
+    paint_dirty: bool,
+    storage_dir: Option<PathBuf>,
+    autosave_due: Option<Instant>,
+    layer_opacity_gesture: Option<(u32, f32)>,
+    messages: Vec<UiMessage>,
+    message_seq: u64,
+    saved_seq: u64,
+    last_save_ok: bool,
+    saver_tx: Sender<SaverMsg>,
+    saver_join: Option<JoinHandle<()>>,
+}
+
+impl EngineState {
+    fn push_message(&mut self, text: impl Into<String>) {
+        self.message_seq += 1;
+        self.messages.push(UiMessage {
+            seq: self.message_seq,
+            text: text.into(),
+        });
+        if self.messages.len() > 12 {
+            let overflow = self.messages.len() - 12;
+            self.messages.drain(0..overflow);
+        }
+    }
+
+    fn schedule_autosave(&mut self) {
+        if self.storage_dir.is_some() {
+            self.autosave_due = Some(Instant::now() + AUTOSAVE_DEBOUNCE);
+        }
+    }
+
+    fn autosave_path(&self) -> Option<PathBuf> {
+        self.storage_dir.as_ref().map(|d| d.join(AUTOSAVE_FILE))
+    }
+
+    fn check_autosave(&mut self) {
+        if let Some(due) = self.autosave_due {
+            if Instant::now() >= due {
+                self.autosave_due = None;
+                if let Some(path) = self.autosave_path() {
+                    let project = ProjectFileV1::from_document(&self.doc);
+                    let _ = self.saver_tx.send(SaverMsg::Save {
+                        path,
+                        project,
+                        notify: true,
+                        reply: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Queues a save on the saver thread and waits for it (ordering with
+    /// pending autosave jobs is preserved by the single saver queue).
+    fn flush_autosave_sync(&mut self) -> bool {
+        let Some(path) = self.autosave_path() else {
+            return false;
+        };
+        let project = ProjectFileV1::from_document(&self.doc);
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
+        if self
+            .saver_tx
+            .send(SaverMsg::Save {
+                path,
+                project,
+                notify: false,
+                reply: Some(reply_tx),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        match reply_rx.recv_timeout(Duration::from_secs(4)) {
+            Ok(Ok(())) => {
+                self.saved_seq += 1;
+                self.last_save_ok = true;
+                self.autosave_due = None;
+                true
+            }
+            Ok(Err(e)) => {
+                self.last_save_ok = false;
+                self.push_message(format!("自动保存失败: {}", e));
+                false
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn invalidate_gpu(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.clear_tile_cache();
+        }
+        self.dirty_tiles.clear();
+        self.paint_dirty = true;
+    }
+
+    fn after_history_change(&mut self) {
+        self.layer_opacity_gesture = None;
+        self.invalidate_gpu();
+        self.schedule_autosave();
+    }
+
+    fn active_size_opacity(&self) -> (f32, f32) {
+        match self.tool {
+            Tool::Brush => (self.brush_size, self.brush_opacity),
+            Tool::Eraser => (self.eraser_size, self.eraser_opacity),
+        }
+    }
+
+    fn state_json(&self) -> String {
+        let (active_size, active_opacity) = self.active_size_opacity();
+        let layers = self
+            .doc
+            .layers
+            .iter()
+            .rev()
+            .map(|l| LayerUi {
+                id: l.id,
+                name: l.name.clone(),
+                is_visible: l.is_visible,
+                is_locked: l.is_locked,
+                opacity: l.opacity,
+                solid_color: l.solid_color,
+                is_background: l.is_background,
+                selected: l.id == self.doc.active_layer_id,
+                tile_count: l.tile_count(),
+            })
+            .collect();
+        let start = self.messages.len().saturating_sub(8);
+        let snapshot = UiSnapshot {
+            canvas_width: self.doc.width,
+            canvas_height: self.doc.height,
+            tool: self.tool as u8,
+            brush_size: self.brush_size,
+            brush_opacity: self.brush_opacity,
+            eraser_size: self.eraser_size,
+            eraser_opacity: self.eraser_opacity,
+            active_size,
+            active_opacity,
+            color_argb: self.color_argb,
+            layers,
+            active_layer_id: self.doc.active_layer_id,
+            can_undo: self.doc.history.can_undo(),
+            can_redo: self.doc.history.can_redo(),
+            undo_depth: self.doc.history.undo_depth(),
+            redo_depth: self.doc.history.redo_depth(),
+            zoom: self.viewport.zoom,
+            eff_scale: self.viewport.eff_scale(self.doc.width, self.doc.height),
+            pan_x: self.viewport.pan_x,
+            pan_y: self.viewport.pan_y,
+            view_w: self.viewport.view_w,
+            view_h: self.viewport.view_h,
+            saved_seq: self.saved_seq,
+            last_save_ok: self.last_save_ok,
+            messages: self.messages[start..].to_vec(),
+            max_draw_layers: MAX_DRAW_LAYERS,
+            draw_layer_count: self.doc.draw_layer_count(),
+        };
+        serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    fn handle_touch(&mut self, action: u8, x: f32, y: f32, pressure: f32, _ts: u64) {
+        let (cx, cy) = self
+            .viewport
+            .screen_to_canvas(x, y, self.doc.width, self.doc.height);
+        let pressure = if pressure.is_finite() {
+            pressure.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let point = StrokePoint { x: cx, y: cy, pressure };
+        match action {
+            0 => {
+                if self.doc.is_stroking() {
+                    return;
+                }
+                let (size, opacity) = self.active_size_opacity();
+                match self
+                    .doc
+                    .begin_stroke(self.tool, size, opacity, self.color_argb, point)
+                {
+                    Ok(tiles) => {
+                        let layer_id = self.doc.active_layer_id;
+                        if !tiles.is_empty() {
+                            for coord in tiles {
+                                self.dirty_tiles.insert((layer_id, coord));
+                            }
+                            self.paint_dirty = true;
+                        }
+                    }
+                    Err(msg) => self.push_message(msg),
+                }
+            }
+            1 => {
+                if !self.doc.is_stroking() {
+                    return;
+                }
+                let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
+                let tiles = self.doc.stroke_to(point);
+                if !tiles.is_empty() {
+                    for coord in tiles {
+                        self.dirty_tiles.insert((layer_id, coord));
+                    }
+                    self.paint_dirty = true;
+                }
+            }
+            2 => {
+                if !self.doc.is_stroking() {
+                    return;
+                }
+                let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
+                let tiles = self.doc.stroke_to(point);
+                for coord in tiles {
+                    self.dirty_tiles.insert((layer_id, coord));
+                }
+                if self.doc.end_stroke().is_some() {
+                    self.paint_dirty = true;
+                    self.schedule_autosave();
+                }
+            }
+            3 => {
+                let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
+                let tiles = self.doc.cancel_stroke();
+                if !tiles.is_empty() {
+                    for coord in tiles {
+                        self.dirty_tiles.insert((layer_id, coord));
+                    }
+                    self.paint_dirty = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn handle_surface_created(&mut self, window: usize) {
+        if let Some(old) = self.renderer.take() {
+            drop(old);
+        }
+        let win_ptr = window as *mut c_void;
+        if win_ptr.is_null() {
+            return;
+        }
+        let native = win_ptr as *mut _;
+        let (sw, sh) = unsafe {
+            (
+                ndk_sys::ANativeWindow_getWidth(native),
+                ndk_sys::ANativeWindow_getHeight(native),
+            )
+        };
+        if sw > 0 && sh > 0 && self.viewport.view_w <= 0.0 {
+            self.viewport.set_size(sw as f32, sh as f32, self.doc.width, self.doc.height);
+        }
+        match Renderer::new(win_ptr, sw.max(1), sh.max(1)) {
+            Ok(renderer) => {
+                log::info!("renderer created, window {}x{}", sw, sh);
+                self.renderer = Some(renderer);
+                self.dirty_tiles.clear();
+                self.paint_dirty = true;
+            }
+            Err(err) => {
+                log::error!("renderer init failed: {}", err);
+                unsafe {
+                    ndk_sys::ANativeWindow_release(native);
+                }
+                self.push_message(format!("渲染初始化失败: {}", err));
+            }
+        }
+    }
+
+    fn render_if_needed(&mut self) {
+        if !self.paint_dirty {
+            return;
+        }
+        #[cfg(target_os = "android")]
+        {
+            let doc = &self.doc;
+            let viewport = &self.viewport;
+            let dirty_tiles = &mut self.dirty_tiles;
+            if let Some(renderer) = self.renderer.as_mut() {
+                match renderer.render(doc, viewport, dirty_tiles) {
+                    Ok(()) => {
+                        self.paint_dirty = false;
+                    }
+                    Err(err) => {
+                        log::error!("render error: {}", err);
+                        self.push_message(format!("渲染错误: {}", err));
+                        self.paint_dirty = false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns false when the render loop should stop.
+    fn handle_cmd(&mut self, cmd: EngineCmd) -> bool {
+        log_cmd(&cmd);
+        match cmd {
+            EngineCmd::SurfaceCreated { window } => {
+                #[cfg(target_os = "android")]
+                self.handle_surface_created(window);
+                #[cfg(not(target_os = "android"))]
+                let _ = window;
+            }
+            EngineCmd::SurfaceDestroyed { reply } => {
+                #[cfg(target_os = "android")]
+                if let Some(renderer) = self.renderer.take() {
+                    drop(renderer);
+                }
+                self.dirty_tiles.clear();
+                self.paint_dirty = true;
+                let _ = reply.send(());
+            }
+            EngineCmd::SurfaceChanged { width, height } => {
+                if width > 0 && height > 0 {
+                    self.viewport
+                        .set_size(width as f32, height as f32, self.doc.width, self.doc.height);
+                    #[cfg(target_os = "android")]
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.resize(width, height);
+                    }
+                    self.paint_dirty = true;
+                }
+            }
+            EngineCmd::Vsync => {
+                self.render_if_needed();
+            }
+            EngineCmd::Touch { action, x, y, pressure, timestamp_ms } => {
+                self.handle_touch(action, x, y, pressure, timestamp_ms);
+            }
+            EngineCmd::UpdateViewport { zoom, pan_x, pan_y } => {
+                self.viewport
+                    .set_transform(zoom, pan_x, pan_y, self.doc.width, self.doc.height);
+                self.paint_dirty = true;
+            }
+            EngineCmd::ResetViewport => {
+                self.viewport.reset();
+                self.viewport
+                    .clamp_pan(self.doc.width, self.doc.height);
+                self.paint_dirty = true;
+            }
+            EngineCmd::SetToolType(tool_type) => {
+                self.tool = Tool::from_u8(tool_type);
+            }
+            EngineCmd::SetBrushParams { size, opacity, argb } => {
+                let size = if size.is_finite() { size.clamp(1.0, 200.0) } else { 24.0 };
+                let opacity = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
+                match self.tool {
+                    Tool::Brush => {
+                        self.brush_size = size;
+                        self.brush_opacity = opacity;
+                    }
+                    Tool::Eraser => {
+                        self.eraser_size = size;
+                        self.eraser_opacity = opacity;
+                    }
+                }
+                if argb != 0 {
+                    self.color_argb = argb;
+                }
+            }
+            EngineCmd::AddLayer { reply } => {
+                let result = match self.doc.add_layer() {
+                    Some(id) => {
+                        self.paint_dirty = true;
+                        self.schedule_autosave();
+                        id as i32
+                    }
+                    None => {
+                        self.push_message(format!("最多支持 {} 个绘图层", MAX_DRAW_LAYERS));
+                        -1
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            EngineCmd::DeleteLayer { id, reply } => {
+                let ok = self.doc.delete_layer(id);
+                if ok {
+                    #[cfg(target_os = "android")]
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.remove_layer(id);
+                    }
+                    self.dirty_tiles.retain(|(layer_id, _)| *layer_id != id);
+                    self.paint_dirty = true;
+                    self.schedule_autosave();
+                } else if let Some(layer) = self.doc.layer(id) {
+                    if layer.is_background {
+                        self.push_message("背景纸层已锁定，不能删除或移动");
+                    } else {
+                        self.push_message("至少保留 1 个绘图层");
+                    }
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::SelectLayer { id } => {
+                self.doc.select_layer(id);
+            }
+            EngineCmd::SetLayerVisibility { id, visible } => {
+                if self.doc.set_layer_visibility(id, visible) {
+                    self.paint_dirty = true;
+                    self.schedule_autosave();
+                }
+            }
+            EngineCmd::BeginLayerOpacity { id } => {
+                if let Some(layer) = self.doc.layer(id) {
+                    self.layer_opacity_gesture = Some((id, layer.opacity));
+                }
+            }
+            EngineCmd::SetLayerOpacity { id, opacity } => {
+                if let Some((gesture_id, _before)) = self.layer_opacity_gesture {
+                    if gesture_id == id {
+                        if self.doc.set_layer_opacity_live(id, opacity) {
+                            self.paint_dirty = true;
+                        }
+                        return true;
+                    }
+                }
+                let before = self.doc.layer(id).map(|l| l.opacity).unwrap_or(1.0);
+                if self.doc.set_layer_opacity_live(id, opacity) {
+                    self.doc.commit_layer_opacity(id, before);
+                    self.paint_dirty = true;
+                    self.schedule_autosave();
+                }
+            }
+            EngineCmd::EndLayerOpacity => {
+                if let Some((id, before)) = self.layer_opacity_gesture.take() {
+                    if self.doc.commit_layer_opacity(id, before) {
+                        self.schedule_autosave();
+                    }
+                    self.paint_dirty = true;
+                }
+            }
+            EngineCmd::SetBackgroundColor(argb) => {
+                if self.doc.set_background_color(argb) {
+                    self.paint_dirty = true;
+                    self.schedule_autosave();
+                }
+            }
+            EngineCmd::Undo { reply } => {
+                let ok = self.doc.undo();
+                if ok {
+                    self.after_history_change();
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::Redo { reply } => {
+                let ok = self.doc.redo();
+                if ok {
+                    self.after_history_change();
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::SaveProject { path, reply } => {
+                let result = project::save_project(&PathBuf::from(&path), &self.doc);
+                match result {
+                    Ok(()) => {
+                        self.saved_seq += 1;
+                        self.last_save_ok = true;
+                        self.push_message("项目已保存");
+                        let _ = reply.send(true);
+                    }
+                    Err(err) => {
+                        self.push_message(format!("保存失败: {}", err));
+                        let _ = reply.send(false);
+                    }
+                }
+            }
+            EngineCmd::LoadProject { path, reply } => {
+                match project::load_project(&PathBuf::from(&path)) {
+                    Ok(doc) => {
+                        self.doc = doc;
+                        self.layer_opacity_gesture = None;
+                        self.invalidate_gpu();
+                        self.schedule_autosave();
+                        self.push_message("项目已加载");
+                        let _ = reply.send(true);
+                    }
+                    Err(err) => {
+                        self.push_message(format!("打开项目失败: {}", err));
+                        let _ = reply.send(false);
+                    }
+                }
+            }
+            EngineCmd::ExportPng { path, reply } => {
+                let result = project::export_png(&PathBuf::from(&path), &self.doc);
+                match result {
+                    Ok(()) => {
+                        let _ = reply.send(true);
+                    }
+                    Err(err) => {
+                        self.push_message(format!("导出失败: {}", err));
+                        let _ = reply.send(false);
+                    }
+                }
+            }
+            EngineCmd::FlushAutosave { reply } => {
+                let ok = self.flush_autosave_sync();
+                let _ = reply.send(ok);
+            }
+            EngineCmd::TrimMemory { level } => {
+                log::info!("onTrimMemory level={}, trimming undo history", level);
+                self.doc.trim_history();
+                self.invalidate_gpu();
+            }
+            EngineCmd::QueryState { reply } => {
+                let _ = reply.send(self.state_json());
+            }
+            EngineCmd::AutosaveFinished(result) => match result {
+                Ok(()) => {
+                    self.saved_seq += 1;
+                    self.last_save_ok = true;
+                }
+                Err(err) => {
+                    self.last_save_ok = false;
+                    self.push_message(format!("自动保存失败: {}", err));
+                }
+            },
+            EngineCmd::Shutdown { reply } => {
+                if self.storage_dir.is_some() {
+                    self.flush_autosave_sync();
+                }
+                let _ = self.saver_tx.send(SaverMsg::Shutdown);
+                if let Some(join) = self.saver_join.take() {
+                    let _ = join.join();
+                }
+                #[cfg(target_os = "android")]
+                if let Some(renderer) = self.renderer.take() {
+                    drop(renderer);
+                }
+                let _ = reply.send(());
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn log_cmd(cmd: &EngineCmd) {
+    match cmd {
+        EngineCmd::Touch { action, x, y, pressure, timestamp_ms } => {
+            if *action != 1 {
+                log::info!(
+                    "cmd Touch action={} x={:.1} y={:.1} p={:.2} t={}",
+                    action, x, y, pressure, timestamp_ms
+                );
+            }
+        }
+        EngineCmd::AddLayer { .. } => log::info!("cmd AddLayer"),
+        EngineCmd::DeleteLayer { id, .. } => log::info!("cmd DeleteLayer id={}", id),
+        EngineCmd::SelectLayer { id } => log::info!("cmd SelectLayer id={}", id),
+        EngineCmd::SetLayerVisibility { id, visible } => {
+            log::info!("cmd SetLayerVisibility id={} visible={}", id, visible)
+        }
+        EngineCmd::BeginLayerOpacity { id } => log::info!("cmd BeginLayerOpacity id={}", id),
+        EngineCmd::EndLayerOpacity => log::info!("cmd EndLayerOpacity"),
+        EngineCmd::SetBackgroundColor(c) => log::info!("cmd SetBackgroundColor 0x{:08X}", c),
+        EngineCmd::Undo { .. } => log::info!("cmd Undo"),
+        EngineCmd::Redo { .. } => log::info!("cmd Redo"),
+        EngineCmd::UpdateViewport { zoom, pan_x, pan_y } => {
+            log::info!("cmd UpdateViewport zoom={:.3} pan=({:.1},{:.1})", zoom, pan_x, pan_y)
+        }
+        EngineCmd::ResetViewport => log::info!("cmd ResetViewport"),
+        EngineCmd::SetToolType(t) => log::info!("cmd SetToolType {}", t),
+        EngineCmd::SurfaceCreated { window } => log::info!("cmd SurfaceCreated 0x{:x}", window),
+        EngineCmd::SurfaceChanged { width, height } => {
+            log::info!("cmd SurfaceChanged {}x{}", width, height)
+        }
+        EngineCmd::SurfaceDestroyed { .. } => log::info!("cmd SurfaceDestroyed"),
+        EngineCmd::SaveProject { .. } => log::info!("cmd SaveProject"),
+        EngineCmd::LoadProject { .. } => log::info!("cmd LoadProject"),
+        EngineCmd::ExportPng { .. } => log::info!("cmd ExportPng"),
+        EngineCmd::FlushAutosave { .. } => log::info!("cmd FlushAutosave"),
+        EngineCmd::TrimMemory { level } => log::info!("cmd TrimMemory {}", level),
+        EngineCmd::Shutdown { .. } => log::info!("cmd Shutdown"),
+        _ => {}
+    }
+}
+
+fn init_logging() {
+    #[cfg(target_os = "android")]
+    {
+        use std::sync::Once;
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            android_logger::init_once(
+                android_logger::Config::default()
+                    .with_max_level(log::LevelFilter::Info)
+                    .with_tag("ConiPainterCore"),
+            );
+        });
+    }
+}
+
+fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, config: EngineConfig) {
+    init_logging();
+    log::info!(
+        "engine starting: {}x{}, bg=0x{:08X}",
+        config.width,
+        config.height,
+        config.bg_color
+    );
+    let storage_dir = config.storage_dir.map(PathBuf::from);
+    let mut doc = Document::new(config.width, config.height, config.bg_color);
+    let mut restored = false;
+    if let Some(dir) = &storage_dir {
+        let autosave = dir.join(AUTOSAVE_FILE);
+        if autosave.exists() {
+            match project::load_project(&autosave) {
+                Ok(loaded) => {
+                    doc = loaded;
+                    restored = true;
+                    log::info!("autosave restored");
+                }
+                Err(err) => {
+                    log::warn!("autosave restore failed: {}", err);
+                }
+            }
+        }
+    }
+
+    let (saver_tx, saver_rx) = unbounded::<SaverMsg>();
+    let saver_cmd_tx = cmd_tx.clone();
+    let saver_join = thread::Builder::new()
+        .name("coni-saver".to_string())
+        .spawn(move || {
+            while let Ok(msg) = saver_rx.recv() {
+                match msg {
+                    SaverMsg::Save { path, project, notify, reply } => {
+                        let result = project::save_project_file(&path, &project);
+                        if let Some(reply_tx) = reply {
+                            let _ = reply_tx.send(result.clone());
+                        }
+                        if notify {
+                            let _ = saver_cmd_tx.send(EngineCmd::AutosaveFinished(result));
+                        }
+                    }
+                    SaverMsg::Shutdown => break,
+                }
+            }
+        })
+        .ok();
+
+    let mut state = EngineState {
+        doc,
+        viewport: Viewport::default(),
+        tool: Tool::Brush,
+        brush_size: 24.0,
+        brush_opacity: 1.0,
+        eraser_size: 40.0,
+        eraser_opacity: 1.0,
+        color_argb: 0xFF1E1E24,
+        #[cfg(target_os = "android")]
+        renderer: None,
+        dirty_tiles: HashSet::new(),
+        paint_dirty: true,
+        storage_dir,
+        autosave_due: None,
+        layer_opacity_gesture: None,
+        messages: Vec::new(),
+        message_seq: 0,
+        saved_seq: 0,
+        last_save_ok: true,
+        saver_tx,
+        saver_join,
+    };
+    if restored {
+        state.push_message("已恢复上次自动保存的画作");
+    }
+
+    'outer: loop {
+        let timeout = if state.autosave_due.is_some() {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(100)
+        };
+        match cmd_rx.recv_timeout(timeout) {
+            Ok(cmd) => {
+                if !state.handle_cmd(cmd) {
+                    break 'outer;
+                }
+                while let Ok(next) = cmd_rx.try_recv() {
+                    if !state.handle_cmd(next) {
+                        break 'outer;
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break 'outer,
+        }
+        state.check_autosave();
+    }
+
+    // Ensure saver thread terminates if the loop ended without Shutdown.
+    let _ = state.saver_tx.send(SaverMsg::Shutdown);
+    if let Some(join) = state.saver_join.take() {
+        let _ = join.join();
+    }
+    log::info!("engine stopped");
+}

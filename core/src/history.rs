@@ -1,0 +1,99 @@
+use crate::layer::Layer;
+use crate::tile::{TileCoord, TileData};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+pub const MAX_UNDO_STEPS: usize = 20;
+pub const TRIM_UNDO_STEPS: usize = 10;
+
+/// One undoable stroke. Records only the Arc references of the tiles touched
+/// by the stroke before it was painted; swapping pointers (< 0.5 ms) restores
+/// the previous state without copying pixels.
+#[derive(Debug)]
+pub struct UndoStep {
+    pub layer_id: u32,
+    pub modified_tiles: Vec<(TileCoord, Option<Arc<TileData>>)>,
+}
+
+/// Every operation that participates in undo/redo. v0.1 keeps a single shared
+/// 20-step stack for strokes, layer add/delete, opacity and visibility.
+#[derive(Debug)]
+pub enum HistoryOp {
+    Tiles(UndoStep),
+    LayerAdded { layer: Layer, index: usize },
+    LayerDeleted { layer: Layer, index: usize },
+    LayerOpacity { layer_id: u32, before: f32, after: f32 },
+    LayerVisibility { layer_id: u32, before: bool, after: bool },
+}
+
+pub struct History {
+    pub undo: VecDeque<HistoryOp>,
+    pub redo: Vec<HistoryOp>,
+    pub max_steps: usize,
+}
+
+impl History {
+    pub fn new(max_steps: usize) -> Self {
+        Self {
+            undo: VecDeque::with_capacity(max_steps),
+            redo: Vec::new(),
+            max_steps,
+        }
+    }
+
+    pub fn push(&mut self, op: HistoryOp) {
+        self.redo.clear();
+        self.undo.push_back(op);
+        while self.undo.len() > self.max_steps {
+            self.undo.pop_front();
+        }
+    }
+
+    pub fn pop_undo(&mut self) -> Option<HistoryOp> {
+        self.undo.pop_back()
+    }
+
+    pub fn push_redo(&mut self, op: HistoryOp) {
+        self.redo.push(op);
+    }
+
+    pub fn pop_redo(&mut self) -> Option<HistoryOp> {
+        self.redo.pop()
+    }
+
+    /// Pushes an undo entry while redoing (keeps the redo stack intact).
+    pub fn push_undo_keep_redo(&mut self, op: HistoryOp) {
+        self.undo.push_back(op);
+        while self.undo.len() > self.max_steps {
+            self.undo.pop_front();
+        }
+    }
+
+    pub fn trim_to(&mut self, max_steps: usize) {
+        self.max_steps = max_steps;
+        while self.undo.len() > max_steps {
+            self.undo.pop_front();
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.redo.len()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+}

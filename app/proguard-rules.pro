@@ -1,0 +1,1 @@
+-keep class com.conipainter.app.engine.ConiPainterJNI { *; }
