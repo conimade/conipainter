@@ -8,6 +8,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
@@ -108,6 +109,25 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             )
             BarIconButton(Icons.Rounded.Undo, "撤销", { controller.undo() }, enabled = state.canUndo)
             BarIconButton(Icons.Rounded.Redo, "重做", { controller.redo() }, enabled = state.canRedo)
+            if (state.watercolorBrushSelected || state.activeLayerIsWatercolor || state.anyWetLayer) {
+                Row(
+                    Modifier
+                        .padding(horizontal = 2.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color(0x22FB923C))
+                        .clickable { ui.dryWatercolor() }
+                        .padding(horizontal = 5.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "吹干💨",
+                        color = Color(0xFFFED7AA),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
             CompactPaperTopButton(
                 active = ui.paperPanelOpen,
                 onClick = {
@@ -168,6 +188,37 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
+    }
+
+    // ------------------------------------------------ v0.9 watercolor capsule / prompt / sliders
+    if (state.watercolorBrushSelected || state.activeLayerIsWatercolor || state.anyWetLayer) {
+        Column(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
+                .fillMaxWidth(0.94f)
+                .blockCanvasTouches(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            WatercolorLayerPrompt(controller = controller, state = state, ui = ui)
+            WatercolorToolbarCapsule(
+                controller = controller,
+                state = state,
+                ui = ui,
+                compact = true,
+                onDry = { ui.dryWatercolor() }
+            )
+            if (ui.watercolorControlsOpen) {
+                WatercolorSlidersCard(
+                    controller = controller,
+                    state = state,
+                    compact = true,
+                    onClose = { ui.watercolorControlsOpen = false }
+                )
+            }
+        }
     }
 
     // ------------------------------------------------ stabilizer floating panel (FR-205)
@@ -261,7 +312,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
         modifier = Modifier
             .align(Alignment.BottomEnd)
             .navigationBarsPadding()
-            .padding(end = 16.dp, bottom = 64.dp),
+            .padding(end = 16.dp, bottom = if (state.watercolorBrushSelected) 118.dp else 64.dp),
         ui = ui,
         controller = controller
     )
@@ -286,6 +337,13 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             .background(CpColors.Panel)
             .blockCanvasTouches()
     ) {
+        if (state.watercolorBrushSelected) {
+            WatercolorBrushStrip(
+                controller = controller,
+                state = state,
+                onDry = { ui.dryWatercolor() }
+            )
+        }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
         Row(
             Modifier
@@ -503,7 +561,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             Modifier
                 .align(Alignment.BottomEnd)
                 .navigationBarsPadding()
-                .padding(end = 10.dp, bottom = 114.dp)
+                .padding(end = 10.dp, bottom = if (state.watercolorBrushSelected) 168.dp else 114.dp)
                 .blockCanvasTouches()
         ) {
             HsvColorWheelCard(
@@ -513,6 +571,12 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             )
         }
     }
+
+    // ------------------------------------------------ v0.9 FR-903 300 ms dry glow sweep
+    WatercolorDryGlowOverlay(
+        seq = ui.watercolorDryGlowSeq,
+        modifier = Modifier.align(Alignment.Center)
+    )
 }
 
 @Composable

@@ -207,4 +207,41 @@ object ConiPainterJNI {
     @JvmStatic external fun nativeRenameBrushGroup(groupId: String, name: String): Boolean
     @JvmStatic external fun nativeDeleteBrushGroup(groupId: String): Boolean
     @JvmStatic external fun nativeAssignBrushGroup(brushUuid: String, groupId: String): Boolean
+
+    // ---------------------------------------------------------- v0.9 real watercolor engine
+
+    /** FR-901/903: create a dedicated watercolor physics layer, returns layer id or -1. */
+    @JvmStatic external fun nativeAddWatercolorLayer(): Int
+
+    /** FR-902: live watercolor physics parameters (wetness/diffusion/fringe/absorbency). */
+    @JvmStatic external fun nativeSetWatercolorParams(
+        wetness: Float,
+        diffusionSpeed: Float,
+        fringeIntensity: Float,
+        paperAbsorbency: Float
+    )
+
+    /** FR-902: pigment density helper (0.1..1.0) for full physics control. */
+    @JvmStatic external fun nativeSetWatercolorParamsFull(
+        wetness: Float,
+        diffusionSpeed: Float,
+        fringeIntensity: Float,
+        paperAbsorbency: Float,
+        pigmentDensity: Float
+    ): Boolean
+
+    /** FR-903: one-click dry/bake the active watercolor layer. */
+    @JvmStatic external fun nativeDryActiveWatercolorLayer(): Boolean
+
+    /** FR-903: bake every still-wet watercolor layer. */
+    @JvmStatic external fun nativeDryAllWatercolorLayers(): Boolean
+
+    /** FR-903: whether a layer still has active flowing wet tiles. */
+    @JvmStatic external fun nativeIsLayerWet(layerId: Int): Boolean
+
+    /** FR-903: whether a layer is a dedicated watercolor layer. */
+    @JvmStatic external fun nativeIsWatercolorLayer(layerId: Int): Boolean
+
+    /** FR-901: select one of the 5 Real Watercolor brush presets (0..4). */
+    @JvmStatic external fun nativeSelectWatercolorBrush(brushIndex: Int): Boolean
 }

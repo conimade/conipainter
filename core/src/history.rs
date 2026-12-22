@@ -1,6 +1,7 @@
 use crate::layer::{BlendMode, Layer};
 use crate::tile::{tile_uniform_color, TileCoord, TileData, TILE_BYTE_SIZE};
-use std::collections::VecDeque;
+use crate::watercolor::WatercolorLayerData;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 pub const MAX_UNDO_STEPS: usize = 20;
@@ -9,10 +10,22 @@ pub const TRIM_UNDO_STEPS: usize = 10;
 /// One undoable stroke. Records only the Arc references of the tiles touched
 /// by the stroke before it was painted; swapping pointers (< 0.5 ms) restores
 /// the previous state without copying pixels.
+/// In-memory pre/post snapshot for a watercolor stroke (never serialized).
+/// Restores the owning layer's visual tiles together with the full sparse
+/// wet/dry field state so undo during active wet diffusion cancels the
+/// simulation with zero residual spread.
+#[derive(Debug, Clone)]
+pub struct WatercolorUndoData {
+    pub layer_tiles: HashMap<TileCoord, Arc<TileData>>,
+    pub state: Option<WatercolorLayerData>,
+}
+
 #[derive(Debug)]
 pub struct UndoStep {
     pub layer_id: u32,
     pub modified_tiles: Vec<(TileCoord, Option<Arc<TileData>>)>,
+    /// Some(..) for watercolor strokes; swaps the whole layer snapshot.
+    pub watercolor: Option<WatercolorUndoData>,
 }
 
 /// Compact snapshot of one tile for flood-fill history. Uniform tiles (the

@@ -595,6 +595,7 @@ fun LayerPanel(
     val full = state.drawLayerCount >= state.maxDrawLayers
     val canMergeVisible = state.layers.count { !it.isBackground && it.isVisible } >= 2
     val scrollState = rememberScrollState()
+    var addMenuOpen by remember { mutableStateOf(false) }
 
     var panelTopInRoot by remember { mutableFloatStateOf(0f) }
     val rowBounds = remember { mutableStateMapOf<Int, Rect>() }
@@ -698,20 +699,48 @@ fun LayerPanel(
                     )
                 }
                 Spacer(Modifier.width(4.dp))
-                Box(
-                    Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(if (full) Color(0x12FFFFFF) else CpColors.AccentDim)
-                        .clickable { controller.addLayer() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        Icons.Rounded.Add,
-                        contentDescription = "新建图层",
-                        tint = if (full) CpColors.TextMuted else CpColors.Accent,
-                        modifier = Modifier.size(17.dp)
-                    )
+                Box {
+                    Box(
+                        Modifier
+                            .size(28.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(if (full) Color(0x12FFFFFF) else CpColors.AccentDim)
+                            .clickable { addMenuOpen = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Rounded.Add,
+                            contentDescription = "新建图层菜单",
+                            tint = if (full) CpColors.TextMuted else CpColors.Accent,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = addMenuOpen,
+                        onDismissRequest = { addMenuOpen = false },
+                        containerColor = CpColors.PanelElevated
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("新建图层", color = CpColors.TextPrimary) },
+                            onClick = {
+                                addMenuOpen = false
+                                controller.addLayer()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "新建水彩层（💧）",
+                                    color = if (full) CpColors.TextMuted else Color(0xFFCCFBF1)
+                                )
+                            },
+                            enabled = !full,
+                            onClick = {
+                                addMenuOpen = false
+                                controller.addWatercolorLayer()
+                            }
+                        )
+                    }
                 }
                 if (onClose != null) {
                     IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
@@ -1010,6 +1039,10 @@ private fun LayerRow(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f, fill = false)
                     )
+                    if (layer.isWatercolor) {
+                        Spacer(Modifier.width(3.dp))
+                        WatercolorLayerBadge(layer) { controller.dryActiveWatercolorLayer() }
+                    }
                     if (layer.selected && !layer.isBackground) {
                         Spacer(Modifier.width(2.dp))
                         Icon(

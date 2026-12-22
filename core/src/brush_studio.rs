@@ -467,7 +467,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
         // ==================== 三、水彩类 (5款) ====================
         BrushDescriptor {
             uuid: "builtin-wc-11".into(),
-            name: "圆头水彩晕染笔".into(),
+            name: "湿润晕染".into(),
             category: "水彩".into(),
             is_built_in: true,
             is_eraser: false,
@@ -498,7 +498,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
         },
         BrushDescriptor {
             uuid: "builtin-wc-12".into(),
-            name: "平头水彩排刷".into(),
+            name: "水痕洗染".into(),
             category: "水彩".into(),
             is_built_in: true,
             is_eraser: false,
@@ -529,7 +529,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
         },
         BrushDescriptor {
             uuid: "builtin-wc-13".into(),
-            name: "水渍边缘沉淀笔".into(),
+            name: "盐粒结晶".into(),
             category: "水彩".into(),
             is_built_in: true,
             is_eraser: false,
@@ -560,7 +560,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
         },
         BrushDescriptor {
             uuid: "builtin-wc-14".into(),
-            name: "干画法飞白水彩".into(),
+            name: "干刷飞白".into(),
             category: "水彩".into(),
             is_built_in: true,
             is_eraser: false,
@@ -591,7 +591,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
         },
         BrushDescriptor {
             uuid: "builtin-wc-15".into(),
-            name: "清水稀释笔".into(),
+            name: "清水稀释".into(),
             category: "水彩".into(),
             is_built_in: true,
             is_eraser: false,

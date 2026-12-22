@@ -1467,6 +1467,135 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeAssi
     )
 }
 
+// ---------------------------------------------------------------- v0.9 real watercolor
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeAddWatercolorLayer(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jint {
+    engine::send_sync(|reply| EngineCmd::AddWatercolorLayer { reply }).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetWatercolorParams(
+    _env: JNIEnv,
+    _this: JObject,
+    wetness: jfloat,
+    diffusion_speed: jfloat,
+    fringe_intensity: jfloat,
+    paper_absorbency: jfloat,
+) -> jboolean {
+    let current = engine::send_sync(|reply| EngineCmd::GetWatercolorParams { reply })
+        .unwrap_or_else(|| vec![0.75, 0.55, 0.60, 0.50, 0.75]);
+    let pigment_density = current.get(4).copied().unwrap_or(0.75);
+    jbool(
+        engine::send_sync(|reply| EngineCmd::SetWatercolorParams {
+            wetness,
+            diffusion_speed,
+            fringe_intensity,
+            paper_absorbency,
+            pigment_density,
+            reply,
+        })
+        .map(|_| true)
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetWatercolorParamsFull(
+    _env: JNIEnv,
+    _this: JObject,
+    wetness: jfloat,
+    diffusion_speed: jfloat,
+    fringe_intensity: jfloat,
+    paper_absorbency: jfloat,
+    pigment_density: jfloat,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::SetWatercolorParams {
+            wetness,
+            diffusion_speed,
+            fringe_intensity,
+            paper_absorbency,
+            pigment_density,
+            reply,
+        })
+        .map(|_| true)
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeDryActiveWatercolorLayer(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::DryActiveWatercolorLayer { reply })
+            .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeDryAllWatercolorLayers(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::DryAllWatercolorLayers { reply })
+            .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeIsLayerWet(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::IsLayerWet {
+            layer_id: layer_id.max(0) as u32,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeIsWatercolorLayer(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::IsWatercolorLayer {
+            layer_id: layer_id.max(0) as u32,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSelectWatercolorBrush(
+    _env: JNIEnv,
+    _this: JObject,
+    brush_index: jint,
+) -> jboolean {
+    let Some(brush) = crate::watercolor::WatercolorBrushId::from_u32(brush_index.max(0) as u32)
+    else {
+        return JNI_FALSE;
+    };
+    let uuid = brush.builtin_uuid().to_string();
+    jbool(
+        engine::send_sync(|reply| EngineCmd::SelectBrushByUuid { uuid, reply })
+            .unwrap_or(false),
+    )
+}
+
 fn int_array_or_null(env: &JNIEnv, pixels: &[i32]) -> jintArray {
     if pixels.is_empty() {
         return std::ptr::null_mut();

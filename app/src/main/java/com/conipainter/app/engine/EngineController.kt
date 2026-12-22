@@ -18,7 +18,11 @@ data class LayerUi(
     val tileCount: Int,
     val blendMode: Int = 0,
     val alphaLocked: Boolean = false,
-    val contentRevision: Long = 0
+    val contentRevision: Long = 0,
+    /** v0.9 FR-903: dedicated watercolor layer marker. */
+    val isWatercolor: Boolean = false,
+    /** v0.9 FR-903: true while the layer still has active wet fluid tiles (💧湿润中). */
+    val isWet: Boolean = false
 )
 
 data class UiMessage(val seq: Long, val text: String)
@@ -105,6 +109,19 @@ data class UiState(
     val blenderBleed: Float = 0.7f,
     val blenderPickupDrag: Float = 0.85f,
     val blenderPresets: List<BlenderPresetUi> = emptyList(),
+    // v0.9 real watercolor engine
+    val watercolorWetness: Float = 0.75f,
+    val watercolorDiffusionSpeed: Float = 0.55f,
+    val watercolorFringeIntensity: Float = 0.60f,
+    val watercolorPaperAbsorbency: Float = 0.50f,
+    val watercolorPigmentDensity: Float = 0.75f,
+    val watercolorBrushSelected: Boolean = false,
+    val activeWatercolorBrush: String? = null,
+    val activeLayerIsWatercolor: Boolean = false,
+    val activeLayerWet: Boolean = false,
+    val anyWetLayer: Boolean = false,
+    val needsWatercolorLayer: Boolean = false,
+    val activeWetTileCount: Int = 0,
     val loaded: Boolean = false
 )
 
@@ -333,7 +350,9 @@ class EngineController {
                     tileCount = l.optInt("tileCount", 0),
                     blendMode = l.optInt("blendMode", 0),
                     alphaLocked = l.optBoolean("alphaLocked", false),
-                    contentRevision = l.optLong("contentRevision", 0L)
+                    contentRevision = l.optLong("contentRevision", 0L),
+                    isWatercolor = l.optBoolean("isWatercolor", false),
+                    isWet = l.optBoolean("isWet", false)
                 )
             )
         }
@@ -457,6 +476,19 @@ class EngineController {
             blenderBleed = o.optDouble("blenderBleed", 0.7).toFloat(),
             blenderPickupDrag = o.optDouble("blenderPickupDrag", 0.85).toFloat(),
             blenderPresets = blenderPresets,
+            watercolorWetness = o.optDouble("watercolorWetness", 0.75).toFloat(),
+            watercolorDiffusionSpeed = o.optDouble("watercolorDiffusionSpeed", 0.55).toFloat(),
+            watercolorFringeIntensity = o.optDouble("watercolorFringeIntensity", 0.60).toFloat(),
+            watercolorPaperAbsorbency = o.optDouble("watercolorPaperAbsorbency", 0.50).toFloat(),
+            watercolorPigmentDensity = o.optDouble("watercolorPigmentDensity", 0.75).toFloat(),
+            watercolorBrushSelected = o.optBoolean("watercolorBrushSelected", false),
+            activeWatercolorBrush = if (o.isNull("activeWatercolorBrush")) null
+                else o.optString("activeWatercolorBrush", "").takeIf { it.isNotBlank() },
+            activeLayerIsWatercolor = o.optBoolean("activeLayerIsWatercolor", false),
+            activeLayerWet = o.optBoolean("activeLayerWet", false),
+            anyWetLayer = o.optBoolean("anyWetLayer", false),
+            needsWatercolorLayer = o.optBoolean("needsWatercolorLayer", false),
+            activeWetTileCount = o.optInt("activeWetTileCount", 0),
             loaded = true
         )
     }
@@ -687,6 +719,97 @@ class EngineController {
     fun setBackgroundColor(argb: Int) {
         ConiPainterJNI.nativeSetBackgroundColor(argb)
         refresh()
+    }
+
+    // ------------------------------------------------------------ v0.9 real watercolor
+
+    fun addWatercolorLayer(): Int {
+        val id = try {
+            ConiPainterJNI.nativeAddWatercolorLayer()
+        } catch (_: Throwable) {
+            -1
+        }
+        refresh()
+        return id
+    }
+
+    fun setWatercolorParamsLive(
+        wetness: Float,
+        diffusionSpeed: Float,
+        fringeIntensity: Float,
+        paperAbsorbency: Float
+    ) {
+        try {
+            ConiPainterJNI.nativeSetWatercolorParams(
+                wetness.coerceIn(0.05f, 1f),
+                diffusionSpeed.coerceIn(0f, 1f),
+                fringeIntensity.coerceIn(0f, 1f),
+                paperAbsorbency.coerceIn(0.1f, 1f)
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun setWatercolorParams(
+        wetness: Float,
+        diffusionSpeed: Float,
+        fringeIntensity: Float,
+        paperAbsorbency: Float,
+        pigmentDensity: Float = state.watercolorPigmentDensity
+    ) {
+        try {
+            ConiPainterJNI.nativeSetWatercolorParamsFull(
+                wetness.coerceIn(0.05f, 1f),
+                diffusionSpeed.coerceIn(0f, 1f),
+                fringeIntensity.coerceIn(0f, 1f),
+                paperAbsorbency.coerceIn(0.1f, 1f),
+                pigmentDensity.coerceIn(0.1f, 1f)
+            )
+        } catch (_: Throwable) {
+        }
+        refresh()
+    }
+
+    fun dryActiveWatercolorLayer(): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeDryActiveWatercolorLayer()
+        } catch (_: Throwable) {
+            false
+        }
+        refresh()
+        return ok
+    }
+
+    fun dryAllWatercolorLayers(): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeDryAllWatercolorLayers()
+        } catch (_: Throwable) {
+            false
+        }
+        refresh()
+        return ok
+    }
+
+    fun isLayerWet(layerId: Int): Boolean = try {
+        ConiPainterJNI.nativeIsLayerWet(layerId)
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun isWatercolorLayer(layerId: Int): Boolean = try {
+        ConiPainterJNI.nativeIsWatercolorLayer(layerId)
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun selectWatercolorBrush(brushIndex: Int): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeSelectWatercolorBrush(brushIndex)
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) refresh()
+        return ok
     }
 
     // ------------------------------------------------------------ v0.4 layers

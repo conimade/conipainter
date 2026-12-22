@@ -70,6 +70,20 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
     // --- v0.8 blender drawer ---
     var blenderPanelOpen by mutableStateOf(false)
 
+    // --- v0.9 real watercolor engine ---
+    /** Expanded physical parameter card for the watercolor capsule. */
+    var watercolorControlsOpen by mutableStateOf(false)
+    /** Brush key whose auto "new watercolor layer" prompt was dismissed. */
+    var watercolorPromptDismissedBrush by mutableStateOf<String?>(null)
+    /** Incremented on each one-click dry to restart the 300 ms glow sweep. */
+    var watercolorDryGlowSeq by mutableIntStateOf(0)
+
+    fun dryWatercolor(): Boolean {
+        val ok = controller.dryAllWatercolorLayers()
+        if (ok) watercolorDryGlowSeq += 1
+        return ok
+    }
+
     // --- v0.3 ColorDrop drag-to-fill + 0.4s tolerance bar ---
     var colorDropActive by mutableStateOf(false)
 

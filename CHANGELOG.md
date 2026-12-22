@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.9.0
+
+- **FR-901 5 款真实水彩笔刷**：内置 `湿润晕染 Wet Wash`、`水痕洗染 Fringe Brush`、`盐粒结晶 Salt Texture`、`干刷飞白 Dry Brush`、`清水稀释 Clear Water`（纯水膜、不沉积颜料），位于笔刷库既有“水彩”分类。
+- **FR-902 实时水分扩散物理**：参数 `wetness` 0.05~1.0、`diffusion_speed` 0~1、`fringe_intensity` 0~1、`paper_absorbency` 0.1~1.0、`pigment_density` 0.1~1.0；水流沿 v0.6 纸纹高度场优先渗入纸谷，湿区颜料混入既有湿场；湿边界蒸发加速 1.8×并回吸悬浮颜料形成边缘沉淀（+20%~45%）；自然蒸发约 12~25 秒（随吸水率变化），吹干后以预乘透明罩染叠加到干颜料。
+- **FR-903 湿润层模拟与自动固化**：仅活跃湿瓦片参与模拟（`dry_tiles` + `water_map` + 预乘 `wet_pigment`，活跃湿瓦片上限 24，最早瓦片优先加速固化）；图层切换、结构操作与工程保存自动固化湿态并保持 `.coniproj` v3 向后兼容；进行中的湿扩散撤销会直接取消模拟并恢复笔画前快照，无残留。
+- **水彩界面**：工具栏参数胶囊 [水量][扩散][边缘沉淀][吹干画布💨]、实时物理参数滑杆、自动提示“新建水彩层（💧）”、图层菜单入口与 `💧湿润流动中` / `☀已干燥固化` 状态徽标；一键吹干带 300ms 暖风扫光，手机底部 5 款真实水彩笔刷面板，平板顶栏显示水量/扩散/沉淀/吹干。
+- **接口与版本**：新增 JNI `nativeAddWatercolorLayer`、`nativeSetWatercolorParams`、`nativeSetWatercolorParamsFull`、`nativeDryActiveWatercolorLayer`、`nativeDryAllWatercolorLayers`、`nativeIsLayerWet`、`nativeIsWatercolorLayer`、`nativeSelectWatercolorBrush`；应用 versionCode 9 / versionName `0.9.0`。
+
 ## v0.8.0
 
 - **FR-801 涂抹与混色器**：新增 6 款混色器预设（只加水、柔和涂抹、粗毛刷推色、颗粒融合、刮刀涂抹、手指晕染）；工具栏独立 [混色器] 入口 + 6 款抽屉，混色时第二个滑杆变为 **混色力度 1%~100%**；引擎新增 `Tool::Blender`（toolType 4）与 `BrushReservoir` 首笔拾色储色器，笔尖首次落点即从画布吸取颜料，随后按 `pickup_drag` 拖拽颜料并叠加前景色。

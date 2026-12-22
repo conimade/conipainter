@@ -12,7 +12,11 @@ use crate::flood_fill::{
     apply_antialiased_fill, canvas_pixel_seed, ScanlineFloodFill, TileGridCache,
 };
 use crate::history::{
-    FloodUndoStep, History, HistoryOp, TileSnapshot, UndoStep, MAX_UNDO_STEPS, TRIM_UNDO_STEPS,
+    FloodUndoStep, History, HistoryOp, TileSnapshot, UndoStep, WatercolorUndoData, MAX_UNDO_STEPS,
+    TRIM_UNDO_STEPS,
+};
+use crate::watercolor::{
+    natural_dry_seconds, simulate_layer_watercolor, stamp_watercolor_pixels, WatercolorBrushId, WatercolorBrushParams, WatercolorDab, WatercolorLayerData,
 };
 use crate::layer::{argb_to_rgba, BlendMode, Layer};
 use crate::paper::{
@@ -71,6 +75,11 @@ pub struct ActiveStroke {
     pub v07_gen: Option<V07StrokeGenerator>,
     /// v0.8 pigment pickup/blending state. Frozen canvas snapshot + reservoir.
     pub blend: Option<BlendStrokeState>,
+    /// v0.9 FR-901: Some(brush) when this stroke is driven by the Real
+    /// Watercolor Engine instead of the regular rasterizer.
+    pub watercolor_brush: Option<WatercolorBrushId>,
+    /// v0.9 pre-stroke watercolor layer snapshot (undo/cancel restores it).
+    pub watercolor_before: Option<WatercolorUndoData>,
 }
 
 impl ActiveStroke {
@@ -113,6 +122,12 @@ pub struct Document {
     pub stroke: Option<ActiveStroke>,
     /// Monotonic per-document stroke seed for deterministic v0.7 dab RNG.
     pub next_stroke_seed: u64,
+    /// v0.9 FR-903 runtime wet/dry watercolor state keyed by layer id. This
+    /// map is memory-only; saving auto-bakes every wet tile into layer.tiles
+    /// so .coniproj v3 serialization and old projects stay fully compatible.
+    pub watercolor: HashMap<u32, WatercolorLayerData>,
+    /// v0.9 FR-902 active real-watercolor simulation parameters.
+    pub watercolor_params: WatercolorBrushParams,
 }
 
 impl Document {
@@ -143,6 +158,8 @@ impl Document {
             history: History::new(MAX_UNDO_STEPS),
             stroke: None,
             next_stroke_seed: 1,
+            watercolor: HashMap::new(),
+            watercolor_params: WatercolorBrushParams::default(),
         }
     }
 
@@ -177,6 +194,8 @@ impl Document {
             history: History::new(MAX_UNDO_STEPS),
             stroke: None,
             next_stroke_seed: 1,
+            watercolor: HashMap::new(),
+            watercolor_params: WatercolorBrushParams::default(),
         }
     }
 
@@ -246,6 +265,8 @@ impl Document {
         if self.draw_layer_count() >= MAX_DRAW_LAYERS {
             return None;
         }
+        // Switching the active layer auto-bakes any still-wet watercolor.
+        self.bake_all_watercolor();
         let id = self.next_layer_id;
         let number = self.next_layer_number;
         self.next_layer_id += 1;
@@ -265,6 +286,7 @@ impl Document {
         if self.layers[index].is_background || self.draw_layer_count() <= 1 {
             return false;
         }
+        self.bake_all_watercolor();
         let layer = self.layers.remove(index);
         self.history.push(HistoryOp::LayerDeleted { layer, index });
         if self.active_layer_id == id {
@@ -296,6 +318,7 @@ impl Document {
         if self.draw_layer_count() >= MAX_DRAW_LAYERS {
             return Err(format!("已达当前版本 {} 层上限", MAX_DRAW_LAYERS));
         }
+        self.bake_all_watercolor();
         let before_layers = self.layers.clone();
         let before_active = self.active_layer_id;
         let new_id = self.next_layer_id;
@@ -308,8 +331,15 @@ impl Document {
             name = name.chars().take(32).collect();
         }
         let duplicate = source.duplicate(new_id, name);
+        let is_wc = self.watercolor.contains_key(&source.id);
+        let dup_tiles = duplicate.tiles.clone();
         let _ = number;
         self.layers.insert(index + 1, duplicate);
+        if is_wc && !self.watercolor.contains_key(&new_id) {
+            let mut wc = WatercolorLayerData::new();
+            wc.dry_tiles = dup_tiles;
+            self.watercolor.insert(new_id, wc);
+        }
         self.active_layer_id = new_id;
         self.push_tree_snapshot(before_layers, before_active);
         Ok(new_id)
@@ -328,6 +358,7 @@ impl Document {
         if from_index == to_index {
             return true;
         }
+        self.bake_all_watercolor();
         let before_layers = self.layers.clone();
         let before_active = self.active_layer_id;
         let layer = self.layers.remove(from_index);
@@ -360,6 +391,7 @@ impl Document {
         if !self.can_merge_layer_down(id) {
             return Err("下方图层为背景纸层或已隐藏，无法向下合并".to_string());
         }
+        self.bake_all_watercolor();
         let before_layers = self.layers.clone();
         let before_active = self.active_layer_id;
         let below_id = self.layers[index - 1].id;
@@ -421,6 +453,7 @@ impl Document {
         if visible_idx.len() < 2 {
             return Err("没有可合并的可见图层".to_string());
         }
+        self.bake_all_watercolor();
         let before_layers = self.layers.clone();
         let before_active = self.active_layer_id;
         let top_index = *visible_idx.last().unwrap();
@@ -474,6 +507,7 @@ impl Document {
         if self.layers[index].is_background {
             return false;
         }
+        let _ = self.bake_watercolor_layer(id);
         if self.layers[index].tiles.is_empty() {
             return true;
         }
@@ -542,7 +576,10 @@ impl Document {
             .iter()
             .any(|l| l.id == id && !l.is_background);
         if selectable {
-            self.active_layer_id = id;
+            if self.active_layer_id != id {
+                self.bake_all_watercolor();
+                self.active_layer_id = id;
+            }
             true
         } else {
             false
@@ -612,6 +649,141 @@ impl Document {
         true
     }
 
+    // ------------------------------------------------------------ v0.9 real watercolor
+
+    /// v0.9 FR-902: updates the active real-watercolor physical parameters.
+    pub fn set_watercolor_params(&mut self, params: WatercolorBrushParams) {
+        self.watercolor_params = params.sanitized();
+    }
+
+    /// v0.9: creates a dedicated watercolor layer (UI "新建水彩层（💧）").
+    pub fn add_watercolor_layer(&mut self) -> Option<u32> {
+        if self.draw_layer_count() >= MAX_DRAW_LAYERS {
+            return None;
+        }
+        self.bake_all_watercolor();
+        let id = self.next_layer_id;
+        let number = self.next_layer_number;
+        self.next_layer_id += 1;
+        self.next_layer_number += 1;
+        let layer = Layer::new_paint_layer(id, format!("水彩 {}", number));
+        let index = self.layers.len();
+        self.layers.push(layer.clone());
+        self.active_layer_id = id;
+        self.history.push(HistoryOp::LayerAdded { layer, index });
+        let mut wc = WatercolorLayerData::new();
+        wc.dry_tiles.clear();
+        self.watercolor.insert(id, wc);
+        Some(id)
+    }
+
+    pub fn is_watercolor_layer(&self, layer_id: u32) -> bool {
+        self.watercolor.contains_key(&layer_id)
+    }
+
+    pub fn is_layer_wet(&self, layer_id: u32) -> bool {
+        self.watercolor
+            .get(&layer_id)
+            .map(|w| w.has_wet())
+            .unwrap_or(false)
+    }
+
+    pub fn has_active_watercolor(&self) -> bool {
+        self.watercolor.values().any(|w| w.has_wet())
+    }
+
+    pub fn active_wet_tile_count(&self) -> usize {
+        self.watercolor
+            .values()
+            .map(|w| w.wet_tiles.len())
+            .sum()
+    }
+
+    /// v0.9 FR-903: bakes one layer's wet state into its dry base and mirrors
+    /// the baked result into Layer.tiles. Returns true when wet tiles existed.
+    pub fn bake_watercolor_layer(&mut self, layer_id: u32) -> bool {
+        let coords: Vec<TileCoord> = match self.watercolor.get(&layer_id) {
+            Some(wc) if !wc.wet_tiles.is_empty() => wc.wet_tiles.keys().copied().collect(),
+            _ => return false,
+        };
+        let layer_index = self.layer_index(layer_id);
+        let wc = match self.watercolor.get_mut(&layer_id) {
+            Some(w) => w,
+            None => return false,
+        };
+        wc.bake_all_wet_to_dry();
+        if let Some(index) = layer_index {
+            let layer = &mut self.layers[index];
+            for coord in &coords {
+                match wc.dry_tiles.get(coord) {
+                    Some(t) => {
+                        layer.tiles.insert(*coord, t.clone());
+                    }
+                    None => {
+                        layer.tiles.remove(coord);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// v0.9 FR-903: bakes every still-wet watercolor layer to dry state.
+    /// Called before project save, layer switch and structural operations.
+    /// Returns the number of layers that had wet tiles baked.
+    pub fn bake_all_watercolor(&mut self) -> usize {
+        let ids: Vec<u32> = self
+            .watercolor
+            .iter()
+            .filter(|(_, w)| !w.wet_tiles.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        let mut baked = 0;
+        for id in ids {
+            if self.bake_watercolor_layer(id) {
+                baked += 1;
+            }
+        }
+        baked
+    }
+
+    /// v0.9 FR-902: advances the wet-fluid simulation for all active layers.
+    /// Marks changed tiles dirty through the returned (layer_id, coords) list.
+    pub fn tick_watercolor(&mut self, dt: f32) -> Vec<(u32, Vec<TileCoord>)> {
+        if !self.has_active_watercolor() || !dt.is_finite() || dt <= 0.0 {
+            return Vec::new();
+        }
+        let texture = texture_for(self.paper.active_paper, self.custom_paper.as_ref());
+        let config = self.paper.sanitized();
+        let params = self.watercolor_params.sanitized();
+        let mut out: Vec<(u32, Vec<TileCoord>)> = Vec::new();
+        for layer in self.layers.iter_mut() {
+            let Some(wc) = self.watercolor.get_mut(&layer.id) else {
+                continue;
+            };
+            if !wc.has_wet() {
+                continue;
+            }
+            let changed = simulate_layer_watercolor(
+                wc,
+                &mut layer.tiles,
+                &params,
+                texture.as_deref(),
+                &config,
+                dt,
+            );
+            if !changed.is_empty() {
+                out.push((layer.id, changed));
+            }
+        }
+        out
+    }
+
+    /// Convenience used by tests/JNI: natural evaporation window in seconds.
+    pub fn watercolor_dry_seconds(&self) -> f32 {
+        natural_dry_seconds(&self.watercolor_params)
+    }
+
     // ----------------------------------------------------------------- strokes
 
     fn active_paint_index(&self) -> Result<usize, String> {
@@ -626,6 +798,66 @@ impl Document {
             return Err("当前图层已隐藏，无法绘制".to_string());
         }
         Ok(index)
+    }
+
+    /// v0.9: injects a stream of v0.7 generator dabs into the active
+    /// watercolor layer's wet fluid field and mirrors the visual result.
+    fn stamp_watercolor_dabs(
+        &mut self,
+        stroke: &mut ActiveStroke,
+        dabs: &[V07Dab],
+    ) -> Vec<TileCoord> {
+        let Some(brush) = stroke.watercolor_brush else {
+            return Vec::new();
+        };
+        let Some(layer_index) = self.layer_index(stroke.layer_id) else {
+            return Vec::new();
+        };
+        if dabs.is_empty() {
+            return Vec::new();
+        }
+        let params = self.watercolor_params.sanitized();
+        let canvas_w = self.width as i32;
+        let canvas_h = self.height as i32;
+        if !self.watercolor.contains_key(&stroke.layer_id) {
+            let mut wc = WatercolorLayerData::new();
+            wc.dry_tiles = self.layers[layer_index].tiles.clone();
+            self.watercolor.insert(stroke.layer_id, wc);
+        }
+        let seed = self.next_stroke_seed.wrapping_mul(2_654_435_761) as u32;
+        let base_opacity = stroke.opacity;
+        let mut touched_set: HashSet<TileCoord> = HashSet::new();
+        let layer = &mut self.layers[layer_index];
+        let wc = self.watercolor.get_mut(&stroke.layer_id).unwrap();
+        for dab in dabs {
+            let wd = WatercolorDab {
+                x: dab.x,
+                y: dab.y,
+                radius_x: dab.radius.max(0.5),
+                radius_y: dab.radius_y.max(0.5),
+                rotation_rad: dab.rotation_rad,
+                pressure: dab.pressure,
+                flow: dab.flow.clamp(0.05, 1.0),
+            };
+            let coords = stamp_watercolor_pixels(
+                brush,
+                &params,
+                dab.color_argb,
+                base_opacity,
+                seed,
+                &wd,
+                wc,
+                &mut layer.tiles,
+                canvas_w,
+                canvas_h,
+            );
+            for c in coords {
+                touched_set.insert(c);
+            }
+        }
+        let mut out: Vec<TileCoord> = touched_set.into_iter().collect();
+        out.sort();
+        out
     }
 
     pub fn begin_stroke(
@@ -667,6 +899,7 @@ impl Document {
     ) -> Result<Vec<TileCoord>, String> {
         let index = self.active_paint_index()?;
         let layer_id = self.layers[index].id;
+        let _ = self.bake_watercolor_layer(layer_id);
         let tool = if preset.is_eraser {
             Tool::Eraser
         } else {
@@ -694,6 +927,8 @@ impl Document {
             descriptor: None,
             v07_gen: None,
             blend: None,
+            watercolor_brush: None,
+            watercolor_before: None,
         };
         let touched = stamp_dab(
             &mut self.layers,
@@ -781,6 +1016,58 @@ impl Document {
             orientation_rad,
         );
         let first_dabs = gen.initial_dabs(p, tilt_rad, orientation_rad);
+        // v0.9 FR-901..903: the five built-in watercolor brushes route their
+        // dab stream into the real wet-fluid field instead of dry rasterizing.
+        if let Some(wc_brush) = WatercolorBrushId::from_builtin_uuid(&d.uuid) {
+            if !self.watercolor.contains_key(&layer_id) {
+                let mut wc = WatercolorLayerData::new();
+                wc.dry_tiles = self.layers[index].tiles.clone();
+                self.watercolor.insert(layer_id, wc);
+            } else {
+                let needs_sync = self
+                    .watercolor
+                    .get(&layer_id)
+                    .map(|w| w.wet_tiles.is_empty())
+                    .unwrap_or(false);
+                if needs_sync {
+                    let tiles = self.layers[index].tiles.clone();
+                    if let Some(wc) = self.watercolor.get_mut(&layer_id) {
+                        wc.dry_tiles = tiles;
+                    }
+                }
+            }
+            let before = WatercolorUndoData {
+                layer_tiles: self.layers[index].tiles.clone(),
+                state: self.watercolor.get(&layer_id).cloned(),
+            };
+            let mut stroke = ActiveStroke {
+                layer_id,
+                tool,
+                preset,
+                opacity: opacity.clamp(0.0, 1.0),
+                color_argb,
+                interp,
+                before: HashMap::new(),
+                mask: HashMap::new(),
+                touched_order: Vec::new(),
+                paper,
+                descriptor: Some(d),
+                v07_gen: Some(gen),
+                blend: None,
+                watercolor_brush: Some(wc_brush),
+                watercolor_before: Some(before),
+            };
+            let touched = self.stamp_watercolor_dabs(&mut stroke, &first_dabs);
+            for c in &touched {
+                if !stroke.touched_order.contains(c) {
+                    stroke.touched_order.push(*c);
+                    stroke.before.insert(*c, None);
+                }
+            }
+            self.stroke = Some(stroke);
+            return Ok(touched);
+        }
+        let _ = self.bake_watercolor_layer(layer_id);
         // v0.8: freeze the sampling source before the first dab. Reads during
         // the stroke never observe this stroke's own writes (ping-pong safety).
         let blend = if d.blend_enabled && !is_eraser {
@@ -819,6 +1106,8 @@ impl Document {
             descriptor: Some(d),
             v07_gen: Some(gen),
             blend,
+            watercolor_brush: None,
+            watercolor_before: None,
         };
         let mut set: HashSet<TileCoord> = HashSet::new();
         for dab in &first_dabs {
@@ -851,15 +1140,25 @@ impl Document {
             };
             if !dabs.is_empty() {
                 let mut stroke = self.stroke.take().unwrap();
-                for dab in &dabs {
-                    for coord in stamp_v07_dab(
-                        &mut self.layers,
-                        self.width as i32,
-                        self.height as i32,
-                        &mut stroke,
-                        dab,
-                    ) {
+                if stroke.watercolor_brush.is_some() {
+                    for coord in self.stamp_watercolor_dabs(&mut stroke, &dabs) {
+                        if !stroke.touched_order.contains(&coord) {
+                            stroke.touched_order.push(coord);
+                            stroke.before.insert(coord, None);
+                        }
                         set.insert(coord);
+                    }
+                } else {
+                    for dab in &dabs {
+                        for coord in stamp_v07_dab(
+                            &mut self.layers,
+                            self.width as i32,
+                            self.height as i32,
+                            &mut stroke,
+                            dab,
+                        ) {
+                            set.insert(coord);
+                        }
                     }
                 }
                 self.stroke = Some(stroke);
@@ -891,14 +1190,23 @@ impl Document {
         let mut stroke = self.stroke.take()?;
         if let Some(mut gen) = stroke.v07_gen.take() {
             let tail = gen.finish_dabs();
-            for dab in &tail {
-                let _ = stamp_v07_dab(
-                    &mut self.layers,
-                    self.width as i32,
-                    self.height as i32,
-                    &mut stroke,
-                    dab,
-                );
+            if stroke.watercolor_brush.is_some() {
+                for coord in self.stamp_watercolor_dabs(&mut stroke, &tail) {
+                    if !stroke.touched_order.contains(&coord) {
+                        stroke.touched_order.push(coord);
+                        stroke.before.insert(coord, None);
+                    }
+                }
+            } else {
+                for dab in &tail {
+                    let _ = stamp_v07_dab(
+                        &mut self.layers,
+                        self.width as i32,
+                        self.height as i32,
+                        &mut stroke,
+                        dab,
+                    );
+                }
             }
         }
         if stroke.touched_order.is_empty() {
@@ -913,6 +1221,7 @@ impl Document {
         self.history.push(HistoryOp::Tiles(UndoStep {
             layer_id,
             modified_tiles,
+            watercolor: stroke.watercolor_before.take(),
         }));
         Some(layer_id)
     }
@@ -923,6 +1232,20 @@ impl Document {
         let Some(mut stroke) = self.stroke.take() else {
             return Vec::new();
         };
+        if let Some(wc_before) = stroke.watercolor_before.take() {
+            if let Some(index) = self.layer_index(stroke.layer_id) {
+                self.layers[index].tiles = wc_before.layer_tiles;
+            }
+            match wc_before.state {
+                Some(state) => {
+                    self.watercolor.insert(stroke.layer_id, state);
+                }
+                None => {
+                    self.watercolor.remove(&stroke.layer_id);
+                }
+            }
+            return stroke.touched_order;
+        }
         if let Some(index) = self.layer_index(stroke.layer_id) {
             let layer = &mut self.layers[index];
             for coord in &stroke.touched_order {
@@ -999,6 +1322,26 @@ impl Document {
 
     fn swap_tiles(&mut self, step: UndoStep) -> UndoStep {
         let layer_id = step.layer_id;
+        if let Some(wc_swap) = step.watercolor {
+            let mut reverse_tiles = HashMap::new();
+            let mut reverse_state = None;
+            if let Some(index) = self.layer_index(layer_id) {
+                let layer = &mut self.layers[index];
+                reverse_tiles = std::mem::replace(&mut layer.tiles, wc_swap.layer_tiles);
+                reverse_state = match wc_swap.state {
+                    Some(state) => self.watercolor.insert(layer_id, state),
+                    None => self.watercolor.remove(&layer_id),
+                };
+            }
+            return UndoStep {
+                layer_id,
+                modified_tiles: Vec::new(),
+                watercolor: Some(WatercolorUndoData {
+                    layer_tiles: reverse_tiles,
+                    state: reverse_state,
+                }),
+            };
+        }
         let mut reverse = Vec::with_capacity(step.modified_tiles.len());
         if let Some(index) = self.layer_index(layer_id) {
             let layer = &mut self.layers[index];
@@ -1013,6 +1356,7 @@ impl Document {
         UndoStep {
             layer_id,
             modified_tiles: reverse,
+            watercolor: None,
         }
     }
 
@@ -1358,6 +1702,7 @@ impl Document {
             }
         }
         let layer_id = self.layers[index].id;
+        let _ = self.bake_watercolor_layer(layer_id);
         let Some((sx, sy)) = canvas_pixel_seed(canvas_x, canvas_y, self.width, self.height) else {
             return Ok(FloodFillResult {
                 elapsed_ms: 0,

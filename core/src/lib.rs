@@ -27,6 +27,7 @@ pub mod stabilizer;
 pub mod stylus;
 pub mod tile;
 pub mod viewport;
+pub mod watercolor;
 
 #[cfg(target_os = "android")]
 pub mod renderer;
@@ -54,3 +55,6 @@ mod tests_v07;
 
 #[cfg(test)]
 mod tests_v08;
+
+#[cfg(test)]
+mod tests_v09;

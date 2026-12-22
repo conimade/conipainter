@@ -10,6 +10,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
@@ -411,6 +412,30 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                 )
             }
 
+            // ------------------------------------------------ v0.9 watercolor prompt + parameter card
+            if (state.watercolorBrushSelected || state.activeLayerIsWatercolor || state.anyWetLayer) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 56.dp)
+                        .blockCanvasTouches(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    WatercolorLayerPrompt(controller = controller, state = state, ui = ui)
+                    if (ui.watercolorControlsOpen) {
+                        WatercolorSlidersCard(
+                            controller = controller,
+                            state = state,
+                            modifier = Modifier.width(340.dp),
+                            compact = false,
+                            onClose = { ui.watercolorControlsOpen = false }
+                        )
+                    }
+                }
+            }
+
             // ------------------------------------------------ right collapsible layer panel (280dp)
             AnimatedVisibility(
                 visible = ui.layerPanelOpen && !ui.layerFloating,
@@ -554,6 +579,16 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                     Spacer(Modifier.width(8.dp))
                     BarIconButton(Icons.Rounded.Undo, "撤销", { controller.undo() }, enabled = state.canUndo)
                     BarIconButton(Icons.Rounded.Redo, "重做", { controller.redo() }, enabled = state.canRedo)
+                    if (state.watercolorBrushSelected || state.activeLayerIsWatercolor || state.anyWetLayer) {
+                        Spacer(Modifier.width(6.dp))
+                        WatercolorToolbarCapsule(
+                            controller = controller,
+                            state = state,
+                            ui = ui,
+                            compact = false,
+                            onDry = { ui.dryWatercolor() }
+                        )
+                    }
                     Spacer(Modifier.width(8.dp))
                     if (screenW >= 880f) {
                         val zoomPct = (state.zoom * 100f).roundToInt()
@@ -760,6 +795,12 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                     }
                 }
             }
+
+            // ------------------------------------------------ v0.9 FR-903 300 ms dry glow sweep
+            WatercolorDryGlowOverlay(
+                seq = ui.watercolorDryGlowSeq,
+                modifier = Modifier.align(Alignment.Center)
+            )
         }
     }
 }

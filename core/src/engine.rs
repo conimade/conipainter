@@ -195,6 +195,28 @@ pub enum EngineCmd {
     RenameBrushGroup { id: String, name: String, reply: Sender<bool> },
     DeleteBrushGroup { id: String, reply: Sender<bool> },
     AssignBrushGroup { uuid: String, group_id: String, reply: Sender<bool> },
+    // ------------------------------------------------------------ v0.9 real watercolor
+    /// FR-901: creates a dedicated wet-capable watercolor layer.
+    AddWatercolorLayer { reply: Sender<i32> },
+    /// FR-902: live watercolor physics parameters (5 sliders).
+    SetWatercolorParams {
+        wetness: f32,
+        diffusion_speed: f32,
+        fringe_intensity: f32,
+        paper_absorbency: f32,
+        pigment_density: f32,
+        reply: Sender<bool>,
+    },
+    /// FR-903: one-click dry/bake the active watercolor layer.
+    DryActiveWatercolorLayer { reply: Sender<bool> },
+    DryAllWatercolorLayers { reply: Sender<bool> },
+    /// FR-903: query whether a layer still has active wet tiles.
+    IsLayerWet { layer_id: u32, reply: Sender<bool> },
+    /// FR-903: query whether a layer is marked as a watercolor layer.
+    IsWatercolorLayer { layer_id: u32, reply: Sender<bool> },
+    /// FR-902: read the active watercolor parameters
+    /// [wetness, diffusion_speed, fringe_intensity, paper_absorbency, pigment_density].
+    GetWatercolorParams { reply: Sender<Vec<f32>> },
 }
 
 enum SaverMsg {
@@ -364,6 +386,10 @@ struct LayerUi {
     blend_mode: u32,
     alpha_locked: bool,
     content_revision: u64,
+    /// v0.9 watercolor layer marker (☀已干燥 when not wet).
+    is_watercolor: bool,
+    /// v0.9 active wet simulation badge (💧湿润中).
+    is_wet: bool,
 }
 
 #[derive(Serialize)]
@@ -473,6 +499,19 @@ struct UiSnapshot {
     blender_bleed: f32,
     blender_pickup_drag: f32,
     blender_presets: serde_json::Value,
+    // v0.9 real watercolor engine state
+    watercolor_wetness: f32,
+    watercolor_diffusion_speed: f32,
+    watercolor_fringe_intensity: f32,
+    watercolor_paper_absorbency: f32,
+    watercolor_pigment_density: f32,
+    watercolor_brush_selected: bool,
+    active_watercolor_brush: Option<String>,
+    active_layer_is_watercolor: bool,
+    active_layer_wet: bool,
+    any_wet_layer: bool,
+    needs_watercolor_layer: bool,
+    active_wet_tile_count: usize,
 }
 
 #[derive(PartialEq)]
@@ -580,7 +619,10 @@ impl EngineState {
         self.project_path.clone()
     }
 
-    fn snapshot(&self) -> ProjectSnapshot {
+    fn snapshot(&mut self) -> ProjectSnapshot {
+        // v0.9 FR-903: auto-bake all wet watercolor layers before saving so
+        // .coniproj v3 stays a plain dry raster snapshot with zero schema drift.
+        self.doc.bake_all_watercolor();
         let mut snap =
             ProjectSnapshot::from_document(&self.doc, &self.project_name, self.project_created_at);
         // A live blend-mode dropdown preview is a transient visual change only:
@@ -609,6 +651,12 @@ impl EngineState {
     fn check_autosave(&mut self) {
         if let Some(due) = self.autosave_due {
             if Instant::now() >= due {
+                // Keep natural watercolor diffusion alive for its full 12..25 s
+                // window; autosave waits until the wet field finishes drying.
+                if self.doc.has_active_watercolor() {
+                    self.autosave_due = Some(Instant::now() + Duration::from_millis(400));
+                    return;
+                }
                 self.autosave_due = None;
                 if let Some(path) = self.autosave_path() {
                     let snapshot = self.snapshot();
@@ -705,6 +753,31 @@ impl EngineState {
         self.invalidate_gpu();
         self.bump_all_content_revs();
         self.schedule_autosave();
+    }
+
+    /// v0.9 FR-902: advances wet-fluid diffusion and marks changed tiles for
+    /// incremental GPU upload. Returns true while any wet tile remains.
+    fn tick_watercolor(&mut self, dt: f32) -> bool {
+        let changes = self.doc.tick_watercolor(dt);
+        let mut touched_layer = false;
+        for (layer_id, coords) in changes {
+            if coords.is_empty() {
+                continue;
+            }
+            self.bump_layer_content_rev(layer_id);
+            for coord in coords {
+                self.dirty_tiles.insert((layer_id, coord));
+            }
+            touched_layer = true;
+        }
+        if touched_layer {
+            self.paint_dirty = true;
+        }
+        let still_wet = self.doc.has_active_watercolor();
+        if !still_wet && touched_layer {
+            self.schedule_autosave();
+        }
+        still_wet
     }
 
     fn active_size_opacity(&self) -> (f32, f32) {
@@ -901,19 +974,25 @@ impl EngineState {
             .layers
             .iter()
             .rev()
-            .map(|l| LayerUi {
-                id: l.id,
-                name: l.name.clone(),
-                is_visible: l.is_visible,
-                is_locked: l.is_locked,
-                opacity: l.opacity,
-                solid_color: l.solid_color,
-                is_background: l.is_background,
-                selected: l.id == self.doc.active_layer_id,
-                tile_count: l.tile_count(),
-                blend_mode: l.blend_mode.as_u32(),
-                alpha_locked: l.alpha_locked,
-                content_revision: self.layer_content_rev(l.id),
+            .map(|l| {
+                let is_wc = self.doc.is_watercolor_layer(l.id);
+                let is_wet = self.doc.is_layer_wet(l.id);
+                LayerUi {
+                    id: l.id,
+                    name: l.name.clone(),
+                    is_visible: l.is_visible,
+                    is_locked: l.is_locked,
+                    opacity: l.opacity,
+                    solid_color: l.solid_color,
+                    is_background: l.is_background,
+                    selected: l.id == self.doc.active_layer_id,
+                    tile_count: l.tile_count(),
+                    blend_mode: l.blend_mode.as_u32(),
+                    alpha_locked: l.alpha_locked,
+                    content_revision: self.layer_content_rev(l.id),
+                    is_watercolor: is_wc,
+                    is_wet: is_wet,
+                }
             })
             .collect();
         let start = self.messages.len().saturating_sub(8);
@@ -943,6 +1022,18 @@ impl EngineState {
             penetration: grain.grain_penetration,
             pressure_weight: grain.pressure_to_grain,
         };
+        let wc_params = self.doc.watercolor_params.sanitized();
+        let selected_wc_brush = if self.v07_active {
+            self.brush_library
+                .data
+                .selected_uuid
+                .as_deref()
+                .and_then(crate::watercolor::WatercolorBrushId::from_builtin_uuid)
+        } else {
+            None
+        };
+        let active_is_wc = self.doc.is_watercolor_layer(self.doc.active_layer_id);
+        let active_wet = self.doc.is_layer_wet(self.doc.active_layer_id);
         let snapshot = UiSnapshot {
             canvas_width: self.doc.width,
             canvas_height: self.doc.height,
@@ -1006,6 +1097,18 @@ impl EngineState {
             blender_pickup_drag: self.blender_params.pickup_drag,
             blender_presets: serde_json::from_str(&blender_presets_json())
                 .unwrap_or(serde_json::Value::Array(Vec::new())),
+            watercolor_wetness: wc_params.wetness,
+            watercolor_diffusion_speed: wc_params.diffusion_speed,
+            watercolor_fringe_intensity: wc_params.fringe_intensity,
+            watercolor_paper_absorbency: wc_params.paper_absorbency,
+            watercolor_pigment_density: wc_params.pigment_density,
+            watercolor_brush_selected: selected_wc_brush.is_some(),
+            active_watercolor_brush: selected_wc_brush.map(|b| b.key().to_string()),
+            active_layer_is_watercolor: active_is_wc,
+            active_layer_wet: active_wet,
+            any_wet_layer: self.doc.has_active_watercolor(),
+            needs_watercolor_layer: selected_wc_brush.is_some() && !active_is_wc,
+            active_wet_tile_count: self.doc.active_wet_tile_count(),
         };
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
     }
@@ -1836,6 +1939,77 @@ impl EngineState {
                 }
                 self.schedule_brush_settings_save();
             }
+            EngineCmd::AddWatercolorLayer { reply } => {
+                self.cancel_blend_preview();
+                let result = match self.doc.add_watercolor_layer() {
+                    Some(id) => {
+                        self.invalidate_gpu();
+                        self.bump_layer_content_rev(id);
+                        self.schedule_autosave();
+                        id as i32
+                    }
+                    None => {
+                        self.push_message(format!("已达当前版本 {} 层上限", MAX_DRAW_LAYERS));
+                        -1
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            EngineCmd::SetWatercolorParams {
+                wetness,
+                diffusion_speed,
+                fringe_intensity,
+                paper_absorbency,
+                pigment_density,
+                reply,
+            } => {
+                let mut p = self.doc.watercolor_params;
+                p.wetness = wetness;
+                p.diffusion_speed = diffusion_speed;
+                p.fringe_intensity = fringe_intensity;
+                p.paper_absorbency = paper_absorbency;
+                p.pigment_density = pigment_density;
+                self.doc.set_watercolor_params(p);
+                self.paint_dirty = true;
+                let _ = reply.send(true);
+            }
+            EngineCmd::DryActiveWatercolorLayer { reply } => {
+                let active = self.doc.active_layer_id;
+                let ok = self.doc.bake_watercolor_layer(active);
+                if ok {
+                    self.invalidate_gpu();
+                    self.bump_layer_content_rev(active);
+                    self.paint_dirty = true;
+                    self.schedule_autosave();
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::DryAllWatercolorLayers { reply } => {
+                let baked = self.doc.bake_all_watercolor();
+                if baked > 0 {
+                    self.invalidate_gpu();
+                    self.bump_all_content_revs();
+                    self.paint_dirty = true;
+                    self.schedule_autosave();
+                }
+                let _ = reply.send(baked > 0);
+            }
+            EngineCmd::IsLayerWet { layer_id, reply } => {
+                let _ = reply.send(self.doc.is_layer_wet(layer_id));
+            }
+            EngineCmd::IsWatercolorLayer { layer_id, reply } => {
+                let _ = reply.send(self.doc.is_watercolor_layer(layer_id));
+            }
+            EngineCmd::GetWatercolorParams { reply } => {
+                let p = self.doc.watercolor_params.sanitized();
+                let _ = reply.send(vec![
+                    p.wetness,
+                    p.diffusion_speed,
+                    p.fringe_intensity,
+                    p.paper_absorbency,
+                    p.pigment_density,
+                ]);
+            }
             EngineCmd::SelectBrushPreset { brush_id } => {
                 if let Some(id) = BrushId::from_u32(brush_id) {
                     self.v07_active = false;
@@ -1930,7 +2104,16 @@ impl EngineState {
                 let _ = reply.send(ok);
             }
             EngineCmd::SelectLayer { id } => {
-                self.doc.select_layer(id);
+                let was_active = self.doc.active_layer_id;
+                if self.doc.select_layer(id) {
+                    if was_active != id {
+                        // FR-903 auto-bake on layer switch: refresh GPU cache
+                        // and UI state without disturbing the visible pixels.
+                        self.invalidate_gpu();
+                        self.bump_all_content_revs();
+                    }
+                    self.paint_dirty = true;
+                }
             }
             EngineCmd::SetLayerVisibility { id, visible } => {
                 if self.doc.set_layer_visibility(id, visible) {
@@ -2779,8 +2962,11 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         }
     }
 
+    let mut last_wet_tick = Instant::now();
     'outer: loop {
-        let timeout = if state.autosave_due.is_some()
+        let timeout = if state.doc.has_active_watercolor() {
+            Duration::from_millis(16)
+        } else if state.autosave_due.is_some()
             || state.brush_settings_due.is_some()
             || state.stylus_settings_due.is_some()
             || state.brush_library_due.is_some()
@@ -2802,6 +2988,13 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break 'outer,
+        }
+        let now = Instant::now();
+        let wet_dt = now.duration_since(last_wet_tick).as_secs_f32();
+        last_wet_tick = now;
+        if state.doc.has_active_watercolor() && wet_dt > 0.0 {
+            state.tick_watercolor(wet_dt);
+            state.render_if_needed();
         }
         state.check_autosave();
         if let Some(due) = state.brush_settings_due {
