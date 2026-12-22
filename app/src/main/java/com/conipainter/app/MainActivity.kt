@@ -1,12 +1,19 @@
 package com.conipainter.app
 
 import android.os.Bundle
+import android.view.KeyEvent as AndroidKeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -16,9 +23,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -32,6 +44,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -39,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.conipainter.app.engine.ConiPainterJNI
 import com.conipainter.app.engine.EngineController
@@ -51,6 +71,7 @@ import com.conipainter.app.ui.ConiPainterTheme
 import com.conipainter.app.ui.GalleryScreen
 import com.conipainter.app.ui.GestureCapsule
 import com.conipainter.app.ui.MagnifierOverlay
+import com.conipainter.app.ui.PillButton
 import com.conipainter.app.ui.PainterSurfaceView
 import com.conipainter.app.ui.PainterUiState
 import com.conipainter.app.ui.StabilizerWavePreview
@@ -111,6 +132,18 @@ class MainActivity : ComponentActivity() {
         super.onStop()
         // Flush the debounced autosave synchronously when going to background.
         if (engineReady) ConiPainterJNI.nativeFlushAutosave()
+    }
+
+    /** FR-505: pure-canvas fullscreen hides/restores system bars. */
+    fun setCanvasFullscreen(fullscreen: Boolean) {
+        val controller = WindowInsetsControllerCompat(window, window.decorView)
+        if (fullscreen) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -268,8 +301,28 @@ private fun CanvasRoute(
     fun closeColorPopup() {
         if (ui.colorPopupOpen) {
             ui.colorPopupOpen = false
+            ui.colorFloating = false
             recordRecent(controller.state.colorArgb)
         }
+    }
+
+    // FR-505: focusable canvas root receives hardware keyboard shortcuts.
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        try {
+            focusRequester.requestFocus()
+        } catch (_: Throwable) {
+        }
+    }
+    val activity = context as? MainActivity
+    LaunchedEffect(ui.fullscreen) {
+        activity?.setCanvasFullscreen(ui.fullscreen)
+    }
+    DisposableEffect(Unit) {
+        onDispose { activity?.setCanvasFullscreen(false) }
+    }
+    BackHandler(enabled = ui.fullscreen) {
+        ui.toggleFullscreen()
     }
 
     // Poll the engine snapshot at ~15 Hz for undo/redo state, layers, zoom, messages.
@@ -293,15 +346,87 @@ private fun CanvasRoute(
         }
     }
 
-    Box(Modifier.fillMaxSize()) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .focusRequester(focusRequester)
+            .focusable()
+            .onPreviewKeyEvent { ev ->
+                val native = ev.nativeKeyEvent
+                val down = ev.type == KeyEventType.KeyDown
+                val up = ev.type == KeyEventType.KeyUp
+                when {
+                    down && ev.key == Key.Spacebar -> {
+                        ui.spaceHeld = true
+                        true
+                    }
+                    up && ev.key == Key.Spacebar -> {
+                        ui.spaceHeld = false
+                        true
+                    }
+                    down && (native.isCtrlPressed || native.isMetaPressed) && ev.key == Key.Z -> {
+                        if (native.repeatCount == 0) {
+                            if (native.isShiftPressed) controller.redo() else controller.undo()
+                        }
+                        true
+                    }
+                    down && !native.isCtrlPressed && !native.isMetaPressed -> {
+                        when (ev.key) {
+                            Key.B -> {
+                                ui.eyedropperMode = false
+                                controller.setTool(0)
+                                true
+                            }
+                            Key.E -> {
+                                ui.eyedropperMode = false
+                                ui.brushPanelOpen = false
+                                controller.setTool(1)
+                                true
+                            }
+                            Key.G -> {
+                                ui.eyedropperMode = false
+                                ui.brushPanelOpen = false
+                                controller.setTool(3)
+                                true
+                            }
+                            Key.I -> {
+                                ui.brushPanelOpen = false
+                                ui.eyedropperMode = false
+                                controller.setTool(2)
+                                true
+                            }
+                            Key.LeftBracket -> {
+                                controller.adjustBrushSizeByStep(-1f)
+                                true
+                            }
+                            Key.RightBracket -> {
+                                controller.adjustBrushSizeByStep(1f)
+                                true
+                            }
+                            Key.Escape -> {
+                                if (ui.fullscreen) {
+                                    ui.toggleFullscreen()
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            else -> false
+                        }
+                    }
+                    else -> false
+                }
+            }
+    ) {
         AndroidView(
             factory = { ctx -> PainterSurfaceView(ctx, controller, ui) },
             modifier = Modifier.matchParentSize()
         )
 
-        // Transparent scrim: any tap on the canvas dismisses the HSV popup
-        // without painting underneath (spec 2.1).
-        if (ui.colorPopupOpen) {
+        // Transparent scrim: any tap on the canvas dismisses the docked HSV popup
+        // without painting underneath (spec 2.1). Detached floating panels do
+        // not install the scrim so the canvas stays interactive.
+        if (ui.colorPopupOpen && !ui.colorFloating && !ui.fullscreen) {
             val interaction = remember { MutableInteractionSource() }
             Box(
                 Modifier
@@ -375,6 +500,27 @@ private fun CanvasRoute(
 
             // FR-304 ColorDrop drag avatar + 0.4s stationary tolerance bar.
             ColorDropOverlay(ui = ui, modifier = Modifier.fillMaxSize())
+
+            // FR-505: semi-transparent corner exit button while in fullscreen.
+            AnimatedVisibility(
+                visible = ui.fullscreen,
+                enter = fadeIn(tween(180)),
+                exit = fadeOut(tween(180)),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(12.dp)
+            ) {
+                PillButton(
+                    Icons.Rounded.FullscreenExit,
+                    "退出全屏",
+                    { ui.toggleFullscreen() },
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xCC14161B))
+                        .border(1.dp, Color(0x66FFFFFF), RoundedCornerShape(12.dp))
+                )
+            }
         }
     }
 }

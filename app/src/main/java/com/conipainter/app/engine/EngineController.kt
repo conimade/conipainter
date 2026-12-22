@@ -70,6 +70,15 @@ data class UiState(
     val messages: List<UiMessage> = emptyList(),
     val maxDrawLayers: Int = 30,
     val drawLayerCount: Int = 1,
+    // v0.5 stylus & tablet
+    val pressureP1X: Float = 1f / 3f,
+    val pressureP1Y: Float = 1f / 3f,
+    val pressureP2X: Float = 2f / 3f,
+    val pressureP2Y: Float = 2f / 3f,
+    val palmMode: Int = 0,
+    val sideButtonAction: Int = 0,
+    val hoverCursorEnabled: Boolean = true,
+    val predictedActive: Boolean = false,
     val loaded: Boolean = false
 )
 
@@ -180,6 +189,14 @@ class EngineController {
             messages = messages,
             maxDrawLayers = o.optInt("maxDrawLayers", 30),
             drawLayerCount = o.optInt("drawLayerCount", 1),
+            pressureP1X = o.optDouble("pressureP1X", 1.0 / 3.0).toFloat(),
+            pressureP1Y = o.optDouble("pressureP1Y", 1.0 / 3.0).toFloat(),
+            pressureP2X = o.optDouble("pressureP2X", 2.0 / 3.0).toFloat(),
+            pressureP2Y = o.optDouble("pressureP2Y", 2.0 / 3.0).toFloat(),
+            palmMode = o.optInt("palmMode", 0),
+            sideButtonAction = o.optInt("sideButtonAction", 0),
+            hoverCursorEnabled = o.optBoolean("hoverCursorEnabled", true),
+            predictedActive = o.optBoolean("predictedActive", false),
             loaded = true
         )
     }
@@ -464,6 +481,66 @@ class EngineController {
         ConiPainterJNI.nativeRenderLayerThumbnail(id, sizePx)
     } catch (_: Throwable) {
         null
+    }
+
+    // ------------------------------------------------------------ v0.5 stylus & tablet
+
+    fun sendStylusBatch(
+        action: Int,
+        packedSamples: FloatArray,
+        sampleCount: Int,
+        isEraserTip: Boolean
+    ) {
+        try {
+            ConiPainterJNI.nativeOnStylusBatchEvent(action, packedSamples, sampleCount, isEraserTip)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun sendHover(
+        isHovering: Boolean,
+        screenX: Float,
+        screenY: Float,
+        tiltRad: Float,
+        orientationRad: Float
+    ) {
+        try {
+            ConiPainterJNI.nativeOnHoverEvent(isHovering, screenX, screenY, tiltRad, orientationRad)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Live drag update: no snapshot query so the curve editor stays 60 fps. */
+    fun setPressureCurveLive(p1x: Float, p1y: Float, p2x: Float, p2y: Float) {
+        try {
+            ConiPainterJNI.nativeSetPressureCurve(p1x, p1y, p2x, p2y)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun setPressureCurve(p1x: Float, p1y: Float, p2x: Float, p2y: Float) {
+        setPressureCurveLive(p1x, p1y, p2x, p2y)
+        refresh()
+    }
+
+    fun adjustBrushSizeByStep(deltaStep: Float) {
+        try {
+            ConiPainterJNI.nativeAdjustBrushSizeByStep(deltaStep)
+        } catch (_: Throwable) {
+        }
+        refresh()
+    }
+
+    fun setStylusSettings(palmMode: Int, sideButtonAction: Int, hoverCursorEnabled: Boolean) {
+        try {
+            ConiPainterJNI.nativeSetStylusSettings(
+                palmMode.coerceIn(0, 1),
+                sideButtonAction.coerceIn(0, 3),
+                hoverCursorEnabled
+            )
+        } catch (_: Throwable) {
+        }
+        refresh()
     }
 
     // ------------------------------------------------------------ viewport

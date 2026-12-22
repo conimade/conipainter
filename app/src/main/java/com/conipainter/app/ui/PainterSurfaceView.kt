@@ -9,6 +9,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.input.motionprediction.MotionEventPredictor
 import com.conipainter.app.engine.ConiPainterJNI
 import com.conipainter.app.engine.EngineController
 import kotlin.math.PI
@@ -38,7 +39,7 @@ class PainterSurfaceView(
     private val ui: PainterUiState
 ) : SurfaceView(context), SurfaceHolder.Callback, Choreographer.FrameCallback {
 
-    private enum class Mode { NONE, PENDING, DRAWING, PINCH, IGNORE, LOUPE }
+    private enum class Mode { NONE, PENDING, DRAWING, PINCH, IGNORE, LOUPE, PALM_PENDING, PAN }
 
     private data class Sample(val x: Float, val y: Float, val pressure: Float, val timeMs: Long)
 
@@ -57,6 +58,11 @@ class PainterSurfaceView(
         private const val QUICK_PINCH_MS = 220L
         private const val QUICK_PINCH_RATIO = 0.25f
         private const val SNAP_THRESHOLD_DEG = 2.5f
+        // --- v0.5 ---
+        private const val SAMPLE_STRIDE = 6
+        private const val STYLUS_COOLDOWN_MS = 350L
+        private const val FOUR_FINGER_TAP_MS = 250L
+        private const val LAYOUT_TMP_FLOATS = 6 * 64
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -72,6 +78,20 @@ class PainterSurfaceView(
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var activeIsStylus = false
     private val pendingBuffer = ArrayList<Sample>(16)
+
+    // --- v0.5 stylus pipeline state (FR-501/503/504/505) ---
+    private var predictor: MotionEventPredictor? = null
+    private var stylusDown = false
+    private var stylusHovering = false
+    private var stylusCooldownUntil = 0L
+    private var activeIsEraserTip = false
+    private var gestureInStylusActive = false
+    private var fourthPointerDownTime = 0L
+    private var sideButtonPressed = false
+    private var sideButtonPrevTool = 0
+    private var panLastX = 0f
+    private var panLastY = 0f
+    private val refreshStylusRunnable = Runnable { refreshStylusUi() }
 
     // Gesture bookkeeping.
     private var lastTouchX = 0f
@@ -165,16 +185,28 @@ class PainterSurfaceView(
         handler.removeCallbacks(pendingFlush)
         handler.removeCallbacks(longPressRunnable)
         handler.removeCallbacks(clearRotationCapsule)
+        handler.removeCallbacks(refreshStylusRunnable)
         resetAnim?.let { handler.removeCallbacks(it) }
         animatingReset = false
         pendingBuffer.clear()
         if (mode == Mode.DRAWING) {
-            ConiPainterJNI.nativeOnTouchEvent(ACTION_CANCEL, 0f, 0f, 0f, System.currentTimeMillis())
+            if (activeIsStylus) {
+                controller.sendStylusBatch(ACTION_CANCEL, FloatArray(0), 0, activeIsEraserTip)
+            } else {
+                ConiPainterJNI.nativeOnTouchEvent(ACTION_CANCEL, 0f, 0f, 0f, System.currentTimeMillis())
+            }
         }
         if (mode == Mode.LOUPE) ui.hideLoupe()
         mode = Mode.NONE
         pinchActive = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
+        stylusDown = false
+        stylusHovering = false
+        stylusCooldownUntil = 0L
+        activeIsEraserTip = false
+        updateSideButton(false)
+        controller.sendHover(false, 0f, 0f, 0f, 0f)
+        if (ui.stylusActive) ui.stylusActive = false
     }
 
     // ------------------------------------------------------------ vsync pump
@@ -197,7 +229,345 @@ class PainterSurfaceView(
         choreographer.postFrameCallback(this)
     }
 
+    // ------------------------------------------------------------ v0.5 stylus helpers
+
+    private fun nowMs(): Long = SystemClock.uptimeMillis()
+
+    private fun isStylusActive(): Boolean =
+        stylusDown || stylusHovering || nowMs() < stylusCooldownUntil
+
+    private fun refreshStylusUi() {
+        val active = isStylusActive()
+        if (ui.stylusActive != active) ui.stylusActive = active
+        handler.removeCallbacks(refreshStylusRunnable)
+        if (active && !stylusDown && !stylusHovering) {
+            val remain = (stylusCooldownUntil - nowMs()).coerceAtLeast(0L)
+            handler.postDelayed(refreshStylusRunnable, remain + 16L)
+        }
+    }
+
+    private fun stylusTilt(event: MotionEvent, index: Int, historical: Int): Float {
+        val v = try {
+            if (historical >= 0) {
+                event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, index, historical)
+            } else {
+                event.getAxisValue(MotionEvent.AXIS_TILT, index)
+            }
+        } catch (_: Throwable) {
+            0f
+        }
+        return if (v.isFinite()) v.coerceIn(0f, (PI / 2.0).toFloat()) else 0f
+    }
+
+    private fun stylusOrientation(event: MotionEvent, index: Int, historical: Int): Float {
+        val v = try {
+            if (historical >= 0) {
+                event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, index, historical)
+            } else {
+                event.getAxisValue(MotionEvent.AXIS_ORIENTATION, index)
+            }
+        } catch (_: Throwable) {
+            0f
+        }
+        return if (v.isFinite()) v.coerceIn(-PI.toFloat(), PI.toFloat()) else 0f
+    }
+
+    private fun stylusButtonDown(event: MotionEvent): Boolean {
+        val mask = MotionEvent.BUTTON_STYLUS_PRIMARY or MotionEvent.BUTTON_STYLUS_SECONDARY
+        return (event.buttonState and mask) != 0
+    }
+
+    /** FR-503: configurable side button mapping (temp eraser / eyedropper / undo / none). */
+    private fun updateSideButton(pressed: Boolean) {
+        if (pressed == sideButtonPressed) return
+        sideButtonPressed = pressed
+        val action = try {
+            controller.state.sideButtonAction
+        } catch (_: Throwable) {
+            3
+        }
+        when (action) {
+            1 -> {
+                if (pressed) {
+                    sideButtonPrevTool = controller.state.tool
+                    if (sideButtonPrevTool != 2) controller.setTool(2)
+                } else if (controller.state.tool == 2) {
+                    controller.setTool(sideButtonPrevTool)
+                }
+            }
+            2 -> if (pressed) controller.undo()
+            else -> Unit
+        }
+    }
+
+    private fun isEraserTipFor(event: MotionEvent, index: Int): Boolean {
+        if (event.getToolType(index) == MotionEvent.TOOL_TYPE_ERASER) return true
+        val action = try {
+            controller.state.sideButtonAction
+        } catch (_: Throwable) {
+            3
+        }
+        return action == 0 && stylusButtonDown(event)
+    }
+
+    private fun resetPredictor() {
+        predictor = try {
+            MotionEventPredictor.newInstance(this)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun recordPredictor(event: MotionEvent) {
+        val p = predictor ?: return
+        try {
+            p.record(event)
+        } catch (_: Throwable) {
+            predictor = null
+        }
+    }
+
+    private fun putSample(
+        out: FloatArray,
+        slot: Int,
+        x: Float,
+        y: Float,
+        pressure: Float,
+        tilt: Float,
+        orientation: Float,
+        predicted: Boolean
+    ) {
+        val b = slot * SAMPLE_STRIDE
+        out[b] = x
+        out[b + 1] = y
+        out[b + 2] = pressure
+        out[b + 3] = tilt
+        out[b + 4] = orientation
+        out[b + 5] = if (predicted) 1f else 0f
+    }
+
+    /** Appends one forward-predicted sample (FR-501) at the end of the packed batch. */
+    private fun appendPredictedSample(
+        event: MotionEvent,
+        index: Int,
+        out: FloatArray,
+        slot: Int
+    ): Boolean {
+        val p = predictor ?: return false
+        val predicted = try {
+            p.predict()
+        } catch (_: Throwable) {
+            null
+        } ?: return false
+        if (predicted.pointerCount <= 0) return false
+        var pi = predicted.findPointerIndex(event.getPointerId(index))
+        if (pi < 0) pi = 0
+        if (pi >= predicted.pointerCount) pi = predicted.pointerCount - 1
+        val x = predicted.getX(pi)
+        val y = predicted.getY(pi)
+        if (!x.isFinite() || !y.isFinite()) return false
+        val curX = event.getX(index)
+        val curY = event.getY(index)
+        if (hypot(x - curX, y - curY) < 0.02f) return false
+        val rawPressure = predicted.getPressure(pi)
+        val pressure = if (rawPressure.isFinite()) {
+            rawPressure.coerceIn(0f, 1f)
+        } else {
+            pressureOf(event, index)
+        }
+        val curTilt = stylusTilt(event, index, -1)
+        val curOrient = stylusOrientation(event, index, -1)
+        val pt = try {
+            predicted.getAxisValue(MotionEvent.AXIS_TILT, pi)
+        } catch (_: Throwable) {
+            0f
+        }
+        val po = try {
+            predicted.getAxisValue(MotionEvent.AXIS_ORIENTATION, pi)
+        } catch (_: Throwable) {
+            0f
+        }
+        val tilt = if (pt.isFinite() && pt > 0.0001f) {
+            pt.coerceIn(0f, (PI / 2.0).toFloat())
+        } else {
+            curTilt
+        }
+        val orient = if (po.isFinite() && abs(po) > 0.0001f) {
+            po.coerceIn(-PI.toFloat(), PI.toFloat())
+        } else {
+            curOrient
+        }
+        if (slot * SAMPLE_STRIDE + SAMPLE_STRIDE > out.size) return false
+        putSample(out, slot, x, y, pressure, tilt, orient, true)
+        return true
+    }
+
+    private fun startStylusDown(event: MotionEvent, index: Int) {
+        handler.removeCallbacks(pendingFlush)
+        handler.removeCallbacks(longPressRunnable)
+        pendingBuffer.clear()
+        pinchActive = false
+        mode = Mode.DRAWING
+        activeIsStylus = true
+        activePointerId = event.getPointerId(index)
+        stylusDown = true
+        stylusHovering = false
+        stylusCooldownUntil = 0L
+        updateSideButton(stylusButtonDown(event))
+        val x = event.getX(index)
+        val y = event.getY(index)
+        val tilt = stylusTilt(event, index, -1)
+        val orient = stylusOrientation(event, index, -1)
+        controller.sendHover(false, x, y, tilt, orient)
+        val eraser = isEraserTipFor(event, index)
+        activeIsEraserTip = eraser
+        resetPredictor()
+        recordPredictor(event)
+        val out = FloatArray(SAMPLE_STRIDE)
+        putSample(out, 0, x, y, pressureOf(event, index), tilt, orient, false)
+        controller.sendStylusBatch(ACTION_DOWN, out, 1, eraser)
+        refreshStylusUi()
+    }
+
+    /** FR-501: full historical batch + current real sample + predicted sample. */
+    private fun sendStylusMove(event: MotionEvent, index: Int) {
+        val hist = event.historySize
+        val maxSamples = hist + 2
+        val out = FloatArray(maxSamples * SAMPLE_STRIDE)
+        var count = 0
+        for (h in 0 until hist) {
+            val p = event.getHistoricalPressure(index, h).coerceIn(0f, 1f)
+            putSample(
+                out,
+                count,
+                event.getHistoricalX(index, h),
+                event.getHistoricalY(index, h),
+                p,
+                stylusTilt(event, index, h),
+                stylusOrientation(event, index, h),
+                false
+            )
+            count++
+        }
+        val x = event.getX(index)
+        val y = event.getY(index)
+        putSample(
+            out,
+            count,
+            x,
+            y,
+            pressureOf(event, index),
+            stylusTilt(event, index, -1),
+            stylusOrientation(event, index, -1),
+            false
+        )
+        count++
+        recordPredictor(event)
+        if (count < maxSamples && appendPredictedSample(event, index, out, count)) count++
+        if (count > 0) {
+            controller.sendStylusBatch(ACTION_MOVE, out, count, activeIsEraserTip)
+        }
+    }
+
+    private fun endStylusSession() {
+        stylusDown = false
+        stylusHovering = false
+        stylusCooldownUntil = SystemClock.uptimeMillis() + STYLUS_COOLDOWN_MS
+        activeIsEraserTip = false
+        updateSideButton(false)
+        refreshStylusUi()
+    }
+
+    private fun sendStylusUp(event: MotionEvent, index: Int) {
+        val x = event.getX(index)
+        val y = event.getY(index)
+        val out = FloatArray(SAMPLE_STRIDE)
+        putSample(
+            out,
+            0,
+            x,
+            y,
+            pressureOf(event, index),
+            stylusTilt(event, index, -1),
+            stylusOrientation(event, index, -1),
+            false
+        )
+        recordPredictor(event)
+        controller.sendStylusBatch(ACTION_UP, out, 1, activeIsEraserTip)
+        endStylusSession()
+    }
+
+    private fun sendStylusCancel() {
+        controller.sendStylusBatch(ACTION_CANCEL, FloatArray(0), 0, activeIsEraserTip)
+        endStylusSession()
+    }
+
+    // ------------------------------------------------------------ v0.5 keyboard Space + drag pan
+
+    private fun startPanFor(event: MotionEvent, index: Int) {
+        mode = Mode.PAN
+        activePointerId = event.getPointerId(index)
+        activeIsStylus = false
+        val st = controller.state
+        vpZoom = st.zoom
+        vpRotation = Math.toRadians(st.rotationDeg.toDouble()).toFloat()
+        vpPanX = st.panX
+        vpPanY = st.panY
+        panLastX = event.getX(index)
+        panLastY = event.getY(index)
+    }
+
+    private fun updatePan(event: MotionEvent) {
+        val index = event.findPointerIndex(activePointerId)
+        if (index < 0) return
+        val x = event.getX(index)
+        val y = event.getY(index)
+        val dx = x - panLastX
+        val dy = y - panLastY
+        if (dx == 0f && dy == 0f) return
+        panLastX = x
+        panLastY = y
+        vpPanX += dx
+        vpPanY += dy
+        controller.updateViewportFull(vpZoom, vpRotation, vpPanX, vpPanY)
+    }
+
     // ------------------------------------------------------------ touch
+
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        if (action == MotionEvent.ACTION_HOVER_ENTER ||
+            action == MotionEvent.ACTION_HOVER_MOVE ||
+            action == MotionEvent.ACTION_HOVER_EXIT
+        ) {
+            if (event.pointerCount > 0) {
+                val index = event.actionIndex.coerceIn(0, event.pointerCount - 1)
+                if (isStylusPointer(event, index)) {
+                    val x = event.getX(index)
+                    val y = event.getY(index)
+                    val tilt = stylusTilt(event, index, -1)
+                    val orient = stylusOrientation(event, index, -1)
+                    when (action) {
+                        MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                            stylusHovering = true
+                            stylusCooldownUntil = 0L
+                            updateSideButton(stylusButtonDown(event))
+                            controller.sendHover(true, x, y, tilt, orient)
+                        }
+                        MotionEvent.ACTION_HOVER_EXIT -> {
+                            stylusHovering = false
+                            stylusCooldownUntil = SystemClock.uptimeMillis() + STYLUS_COOLDOWN_MS
+                            updateSideButton(false)
+                            controller.sendHover(false, x, y, tilt, orient)
+                        }
+                    }
+                    refreshStylusUi()
+                    return true
+                }
+            }
+        }
+        return super.onHoverEvent(event)
+    }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
@@ -232,6 +602,7 @@ class PainterSurfaceView(
         pinchActive = false
         gestureStartTime = event.eventTime
         maxPointers = event.pointerCount
+        fourthPointerDownTime = if (event.pointerCount >= 4) event.eventTime else 0L
         moveAccum = 0f
         pinchMoved = 0f
         pinchStartDist = 0f
@@ -241,7 +612,41 @@ class PainterSurfaceView(
         val y = event.getY(index)
         lastTouchX = x
         lastTouchY = y
+        gestureInStylusActive = isStylusActive()
 
+        if (ui.spaceHeld) {
+            // FR-505 keyboard Space + drag pan.
+            gestureInStylusActive = false
+            startPanFor(event, index)
+            return
+        }
+        if (isStylusPointer(event, index)) {
+            if (ui.eyedropperMode) {
+                mode = Mode.LOUPE
+                loupeFromToolbar = true
+                ui.loupeColor = controller.state.colorArgb
+                updateLoupe(x, y, force = true)
+                return
+            }
+            // Stylus has priority and zero disambiguation delay.
+            startStylusDown(event, index)
+            return
+        }
+        // FR-503 palm rejection state machine: stylus active / 350 ms cooldown.
+        if (gestureInStylusActive) {
+            val palmMode = try {
+                controller.state.palmMode
+            } catch (_: Throwable) {
+                0
+            }
+            if (palmMode == 1) {
+                mode = Mode.IGNORE
+            } else {
+                mode = Mode.PALM_PENDING
+                activeIsStylus = false
+            }
+            return
+        }
         if (ui.eyedropperMode) {
             // Toolbar eyedropper mode: slide to sample, lift to confirm.
             mode = Mode.LOUPE
@@ -250,25 +655,29 @@ class PainterSurfaceView(
             updateLoupe(x, y, force = true)
             return
         }
-        if (isStylusPointer(event, index)) {
-            // Stylus has priority and zero disambiguation delay.
-            mode = Mode.DRAWING
-            activeIsStylus = true
-            ConiPainterJNI.nativeOnTouchEvent(
-                ACTION_DOWN, x, y, pressureOf(event, index), event.eventTime
-            )
-        } else {
-            mode = Mode.PENDING
-            activeIsStylus = false
-            pendingBuffer.add(Sample(x, y, 1f, event.eventTime))
-            handler.postDelayed(pendingFlush, DISAMBIGUATION_MS)
-            handler.postDelayed(longPressRunnable, LONG_PRESS_MS)
-        }
+        mode = Mode.PENDING
+        activeIsStylus = false
+        pendingBuffer.add(Sample(x, y, 1f, event.eventTime))
+        handler.postDelayed(pendingFlush, DISAMBIGUATION_MS)
+        handler.postDelayed(longPressRunnable, LONG_PRESS_MS)
     }
 
     private fun onPointerDown(event: MotionEvent) {
         maxPointers = max(maxPointers, event.pointerCount)
+        if (event.pointerCount >= 4 && fourthPointerDownTime == 0L) {
+            fourthPointerDownTime = event.eventTime
+        }
         handler.removeCallbacks(longPressRunnable)
+        val newIndex = event.actionIndex.coerceIn(0, event.pointerCount - 1)
+        if (isStylusPointer(event, newIndex) && mode != Mode.DRAWING && mode != Mode.LOUPE) {
+            // Stylus priority: cancel any in-flight finger gesture (without
+            // emitting stray taps/undo) and start a stylus stroke immediately.
+            handler.removeCallbacks(pendingFlush)
+            pendingBuffer.clear()
+            pinchActive = false
+            startStylusDown(event, newIndex)
+            return
+        }
         when (mode) {
             Mode.PENDING -> {
                 // Second finger arrived inside the 25 ms window: discard all
@@ -276,13 +685,32 @@ class PainterSurfaceView(
                 handler.removeCallbacks(pendingFlush)
                 pendingBuffer.clear()
                 mode = Mode.PINCH
+                gestureInStylusActive = false
                 pinchId1 = event.getPointerId(0)
                 pinchId2 = event.getPointerId(1)
                 anchorPinch(event, resetFromState = true, recordStart = true)
             }
+            Mode.PALM_PENDING -> {
+                // FR-503 smart mode: two fingers during active stylus are
+                // allowed to pinch/rotate or two-finger-tap undo.
+                if (event.pointerCount >= 2) {
+                    pinchId1 = event.getPointerId(0)
+                    pinchId2 = event.getPointerId(1)
+                    mode = Mode.PINCH
+                    anchorPinch(event, resetFromState = true, recordStart = true)
+                }
+            }
+            Mode.PAN -> {
+                if (event.pointerCount >= 2) {
+                    pinchId1 = event.getPointerId(0)
+                    pinchId2 = event.getPointerId(1)
+                    mode = Mode.PINCH
+                    anchorPinch(event, resetFromState = true, recordStart = true)
+                }
+            }
             Mode.PINCH -> {
                 // Third finger for three-finger tap: keep tracking the first two.
-                reanchorPinch(event)
+                if (!gestureInStylusActive) reanchorPinch(event)
             }
             Mode.LOUPE -> {
                 // Additional finger during eyedropper: ignore.
@@ -309,6 +737,7 @@ class PainterSurfaceView(
                 sendHistory(event, index)
             }
             Mode.PINCH -> updatePinch(event)
+            Mode.PAN -> updatePan(event)
             Mode.LOUPE -> {
                 val index = event.findPointerIndex(activePointerId)
                 if (index < 0) return
@@ -316,7 +745,7 @@ class PainterSurfaceView(
                 lastTouchY = event.getY(index)
                 updateLoupe(lastTouchX, lastTouchY, force = false)
             }
-            Mode.IGNORE, Mode.NONE -> Unit
+            Mode.PALM_PENDING, Mode.IGNORE, Mode.NONE -> Unit
         }
     }
 
@@ -333,14 +762,28 @@ class PainterSurfaceView(
         when (mode) {
             Mode.DRAWING -> {
                 if (liftedId == activePointerId) {
-                    val index = event.actionIndex
-                    ConiPainterJNI.nativeOnTouchEvent(
-                        ACTION_UP, event.getX(index), event.getY(index),
-                        pressureOf(event, index), event.eventTime
-                    )
+                    val index = event.actionIndex.coerceIn(0, event.pointerCount - 1)
+                    if (activeIsStylus) {
+                        sendStylusUp(event, index)
+                    } else {
+                        ConiPainterJNI.nativeOnTouchEvent(
+                            ACTION_UP, event.getX(index), event.getY(index),
+                            pressureOf(event, index), event.eventTime
+                        )
+                    }
                     mode = if (event.pointerCount - 1 > 0) Mode.IGNORE else Mode.NONE
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                 }
+            }
+            Mode.PAN -> {
+                if (liftedId == activePointerId) {
+                    mode = if (event.pointerCount - 1 > 0) Mode.IGNORE else Mode.NONE
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                }
+            }
+            Mode.PALM_PENDING -> {
+                mode = if (event.pointerCount - 1 > 0) Mode.IGNORE else Mode.NONE
+                activePointerId = MotionEvent.INVALID_POINTER_ID
             }
             Mode.PINCH -> {
                 if (event.pointerCount - 1 < 2) {
@@ -385,12 +828,23 @@ class PainterSurfaceView(
             }
             Mode.DRAWING -> {
                 val idx = event.findPointerIndex(activePointerId)
-                if (idx >= 0) {
+                if (activeIsStylus) {
+                    sendStylusUp(event, if (idx >= 0) idx else index)
+                } else if (idx >= 0) {
                     ConiPainterJNI.nativeOnTouchEvent(
                         ACTION_UP, event.getX(idx), event.getY(idx),
                         pressureOf(event, idx), event.eventTime
                     )
                 }
+                mode = Mode.NONE
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+            }
+            Mode.PAN -> {
+                controller.refresh()
+                mode = Mode.NONE
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+            }
+            Mode.PALM_PENDING -> {
                 mode = Mode.NONE
                 activePointerId = MotionEvent.INVALID_POINTER_ID
             }
@@ -426,14 +880,20 @@ class PainterSurfaceView(
         animatingReset = false
         pendingBuffer.clear()
         if (mode == Mode.DRAWING) {
-            ConiPainterJNI.nativeOnTouchEvent(ACTION_CANCEL, 0f, 0f, 0f, event.eventTime)
+            if (activeIsStylus) {
+                sendStylusCancel()
+            } else {
+                ConiPainterJNI.nativeOnTouchEvent(ACTION_CANCEL, 0f, 0f, 0f, event.eventTime)
+            }
         }
         if (mode == Mode.LOUPE) {
             if (!loupeFromToolbar) ui.eyedropperMode = false
             ui.hideLoupe()
         }
+        updateSideButton(false)
         mode = Mode.NONE
         pinchActive = false
+        gestureInStylusActive = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         scheduleCapsuleHide()
     }
@@ -455,20 +915,21 @@ class PainterSurfaceView(
     }
 
     private fun sendHistory(event: MotionEvent, index: Int) {
-        val stylus = activeIsStylus && isStylusPointer(event, index)
+        if (activeIsStylus) {
+            sendStylusMove(event, index)
+            return
+        }
         for (h in 0 until event.historySize) {
-            val p = if (stylus) event.getHistoricalPressure(index, h).coerceIn(0f, 1f) else 1f
             ConiPainterJNI.nativeOnTouchEvent(
                 ACTION_MOVE,
                 event.getHistoricalX(index, h),
                 event.getHistoricalY(index, h),
-                p,
+                1f,
                 event.getHistoricalEventTime(h)
             )
         }
-        val p = if (stylus) event.getPressure(index).coerceIn(0f, 1f) else 1f
         ConiPainterJNI.nativeOnTouchEvent(
-            ACTION_MOVE, event.getX(index), event.getY(index), p, event.eventTime
+            ACTION_MOVE, event.getX(index), event.getY(index), 1f, event.eventTime
         )
     }
 
@@ -684,7 +1145,25 @@ class PainterSurfaceView(
         val ratio = if (pinchStartDist > 1f) pinchPrevDist / pinchStartDist else 1f
         val multiTap = pinchMoved < multiTapSlop
         val inwardFast = abs(ratio - 1f) > QUICK_PINCH_RATIO && ratio < 1f
-        if (maxPointers == 2 && duration < MULTI_TAP_MS && multiTap && abs(ratio - 1f) < 0.08f) {
+        if (gestureInStylusActive) {
+            // FR-503: during active stylus only two-finger pinch/rotate and
+            // two-finger tap undo are allowed; all other finger gestures are
+            // swallowed as palm input.
+            if (maxPointers == 2 && duration < MULTI_TAP_MS && multiTap && abs(ratio - 1f) < 0.08f) {
+                if (controller.undo()) flashCapsule("已撤销")
+            }
+            return
+        }
+        val fourthDuration = if (fourthPointerDownTime > 0L) {
+            event.eventTime - fourthPointerDownTime
+        } else {
+            duration
+        }
+        if (!ui.compact && maxPointers >= 4 && fourthDuration in 0..FOUR_FINGER_TAP_MS && multiTap) {
+            // FR-505 four-finger tap toggles pure-canvas fullscreen (tablet only).
+            ui.toggleFullscreen()
+            flashCapsule(if (ui.fullscreen) "全屏模式" else "退出全屏")
+        } else if (maxPointers == 2 && duration < MULTI_TAP_MS && multiTap && abs(ratio - 1f) < 0.08f) {
             if (controller.undo()) flashCapsule("已撤销")
         } else if (maxPointers >= 3 && duration < MULTI_TAP_MS && multiTap) {
             if (controller.redo()) flashCapsule("已重做")

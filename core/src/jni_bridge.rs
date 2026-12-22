@@ -3,7 +3,7 @@
 //! serialization all live on the Rust engine threads.
 
 use crate::engine::{self, EngineCmd};
-use jni::objects::{JObject, JString};
+use jni::objects::{JFloatArray, JObject, JString};
 use jni::sys::{
     jboolean, jbyteArray, jfloat, jfloatArray, jint, jintArray, jlong, jstring, JNI_FALSE,
     JNI_TRUE,
@@ -901,6 +901,103 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeFloo
         reply,
     })
     .unwrap_or(-1)
+}
+
+// ---------------------------------------------------------------- v0.5 stylus JNI
+
+fn read_float_array(env: &mut JNIEnv, arr: &JFloatArray, max_len: usize) -> Vec<f32> {
+    let len = env.get_array_length(arr).unwrap_or(0).max(0) as usize;
+    let count = len.min(max_len);
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0.0f32; count];
+    if env.get_float_array_region(arr, 0, &mut buf).is_err() {
+        return Vec::new();
+    }
+    buf
+}
+
+/// FR-501: batched historical + predicted stylus samples.
+/// packedSamples holds 6 f32 per sample: x, y, pressure, tilt, orientation,
+/// isPredicted.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeOnStylusBatchEvent(
+    mut env: JNIEnv,
+    _this: JObject,
+    action: jint,
+    packed_samples: JFloatArray,
+    sample_count: jint,
+    is_eraser_tip: jboolean,
+) {
+    let count = sample_count.max(0) as usize;
+    let floats = read_float_array(&mut env, &packed_samples, count * crate::stylus::SAMPLE_STRIDE);
+    let samples = crate::stylus::parse_packed_samples(&floats, count);
+    let _ = engine::send_cmd(EngineCmd::StylusBatch {
+        action: action.clamp(0, 3) as u8,
+        samples,
+        is_eraser_tip: is_eraser_tip != JNI_FALSE,
+    });
+}
+
+/// FR-504: hover cursor position / tilt state. Disabled cursors are simply
+/// ignored by the renderer; the state is still stored.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeOnHoverEvent(
+    _env: JNIEnv,
+    _this: JObject,
+    is_hovering: jboolean,
+    screen_x: jfloat,
+    screen_y: jfloat,
+    tilt_rad: jfloat,
+    orientation_rad: jfloat,
+) {
+    let _ = engine::send_cmd(EngineCmd::Hover {
+        hovering: is_hovering != JNI_FALSE,
+        x: screen_x,
+        y: screen_y,
+        tilt_rad,
+        orientation_rad,
+    });
+}
+
+/// FR-502: update the two cubic Bezier pressure-curve control points.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetPressureCurve(
+    _env: JNIEnv,
+    _this: JObject,
+    p1x: jfloat,
+    p1y: jfloat,
+    p2x: jfloat,
+    p2y: jfloat,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetPressureCurve { p1x, p1y, p2x, p2y });
+}
+
+/// FR-505: keyboard [ / ] brush-size adjustment.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeAdjustBrushSizeByStep(
+    _env: JNIEnv,
+    _this: JObject,
+    delta_step: jfloat,
+) {
+    let _ = engine::send_cmd(EngineCmd::AdjustBrushSizeByStep(delta_step));
+}
+
+/// FR-503/504: palm rejection mode, side-button mapping and hover toggle.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetStylusSettings(
+    _env: JNIEnv,
+    _this: JObject,
+    palm_mode: jint,
+    side_button_action: jint,
+    hover_cursor_enabled: jboolean,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetStylusSettings {
+        palm_mode: palm_mode.clamp(0, 1) as u8,
+        side_button_action: side_button_action.clamp(0, 3) as u8,
+        hover_cursor_enabled: hover_cursor_enabled != JNI_FALSE,
+    });
 }
 
 fn jstring_or_null(env: &JNIEnv, value: Option<String>) -> jstring {

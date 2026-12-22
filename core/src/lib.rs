@@ -21,6 +21,7 @@ pub mod project;
 pub mod project_v2;
 pub mod psd;
 pub mod stabilizer;
+pub mod stylus;
 pub mod tile;
 pub mod viewport;
 
@@ -38,3 +39,6 @@ mod tests_v03;
 
 #[cfg(test)]
 mod tests_v04;
+
+#[cfg(test)]
+mod tests_v05;

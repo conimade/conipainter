@@ -1,10 +1,17 @@
 use crate::brush::{StrokePoint, Tool};
-use crate::brush_preset::{BrushId, BrushPresetRegistry, BrushRegistryData, PRESETS};
+use crate::brush_preset::{
+    adjust_size_by_step, BrushId, BrushPresetRegistry, BrushRegistryData, PRESETS,
+};
 use crate::document::{render_layer_thumbnail_argb, Document, MAX_DRAW_LAYERS};
 use crate::layer::BlendMode;
 use crate::project;
 use crate::project_v2::{self, ProjectMeta, ProjectSnapshot};
 use crate::stabilizer::StrokeStabilizer;
+use crate::stylus::{
+    android_orientation_to_screen_angle, hover_cursor_geometry, load_stylus_settings,
+    save_stylus_settings_atomic, screen_angle_to_canvas_angle, tilt_mapping, PredictedDab,
+    PredictedOverlay, PressureCurveLUT, StylusSample, StylusSettings,
+};
 use crate::tile::TileCoord;
 use crate::viewport::Viewport;
 #[cfg(target_os = "android")]
@@ -84,6 +91,36 @@ pub enum EngineCmd {
     AutosaveFinished(Result<(), String>),
     CloseProject { reply: Sender<()> },
     Shutdown { reply: Sender<()> },
+    // ------------------------------------------------------------ v0.5 stylus
+    /// FR-501: batched historical + predicted stylus samples.
+    StylusBatch {
+        action: u8,
+        samples: Vec<StylusSample>,
+        is_eraser_tip: bool,
+    },
+    /// FR-504: hover cursor state (screen coordinates, radians).
+    Hover {
+        hovering: bool,
+        x: f32,
+        y: f32,
+        tilt_rad: f32,
+        orientation_rad: f32,
+    },
+    /// FR-502: two cubic Bezier control points.
+    SetPressureCurve {
+        p1x: f32,
+        p1y: f32,
+        p2x: f32,
+        p2y: f32,
+    },
+    /// FR-505: keyboard [ / ] brush-size increment.
+    AdjustBrushSizeByStep(f32),
+    /// FR-503/504: palm rejection mode, side button mapping, hover toggle.
+    SetStylusSettings {
+        palm_mode: u8,
+        side_button_action: u8,
+        hover_cursor_enabled: bool,
+    },
 }
 
 enum SaverMsg {
@@ -307,6 +344,15 @@ struct UiSnapshot {
     messages: Vec<UiMessage>,
     max_draw_layers: usize,
     draw_layer_count: usize,
+    // v0.5 stylus & tablet state
+    pressure_p1_x: f32,
+    pressure_p1_y: f32,
+    pressure_p2_x: f32,
+    pressure_p2_y: f32,
+    palm_mode: u8,
+    side_button_action: u8,
+    hover_cursor_enabled: bool,
+    predicted_active: bool,
 }
 
 struct EngineState {
@@ -343,6 +389,19 @@ struct EngineState {
     last_save_ok: bool,
     saver_tx: Sender<SaverMsg>,
     saver_join: Option<JoinHandle<()>>,
+    // v0.5 stylus pipeline state
+    stylus: StylusSettings,
+    stylus_lut: PressureCurveLUT,
+    stylus_settings_dirty: bool,
+    stylus_settings_due: Option<Instant>,
+    hover_hovering: bool,
+    hover_x: f32,
+    hover_y: f32,
+    hover_tilt_rad: f32,
+    hover_orientation_rad: f32,
+    predicted: PredictedOverlay,
+    /// Previous (preset, tool) while a flipped eraser tip is active.
+    eraser_tip_override: Option<(BrushId, Tool)>,
 }
 
 impl EngineState {
@@ -463,6 +522,7 @@ impl EngineState {
     fn after_history_change(&mut self) {
         self.layer_opacity_gesture = None;
         self.blend_preview_original = None;
+        self.predicted.clear();
         self.invalidate_gpu();
         self.bump_all_content_revs();
         self.schedule_autosave();
@@ -488,6 +548,7 @@ impl EngineState {
     /// refresh thumbnails and schedule an autosave.
     fn after_structural_change(&mut self) {
         self.layer_opacity_gesture = None;
+        self.predicted.clear();
         self.invalidate_gpu();
         self.bump_all_content_revs();
         self.schedule_autosave();
@@ -511,6 +572,52 @@ impl EngineState {
         if let Some(dir) = self.storage_dir.clone() {
             let _ = save_brush_registry_atomic(&dir, &self.brushes);
         }
+    }
+
+    fn schedule_stylus_settings_save(&mut self) {
+        self.stylus_settings_dirty = true;
+        self.stylus_settings_due = Some(Instant::now() + Duration::from_millis(400));
+    }
+
+    fn flush_stylus_settings(&mut self) {
+        if !self.stylus_settings_dirty {
+            return;
+        }
+        self.stylus_settings_dirty = false;
+        self.stylus_settings_due = None;
+        if let Some(dir) = self.storage_dir.clone() {
+            let _ = save_stylus_settings_atomic(&dir, &self.stylus);
+        }
+    }
+
+    /// Current pressure-adjusted hover cursor geometry. None when hidden.
+    fn hover_cursor(&self) -> Option<crate::stylus::HoverCursor> {
+        if !self.stylus.hover_cursor_enabled || !self.hover_hovering {
+            return None;
+        }
+        let preset = self.brushes.selected().preset();
+        let (size, _) = self.active_size_opacity();
+        // 1:1 on-screen tip size: canvas px scaled by the current viewport
+        // fit+zoom so the hover outline matches the rendered stroke footprint.
+        let eff = self.viewport.eff_scale(self.doc.width, self.doc.height);
+        let base_radius = (size * 0.5 * eff).max(0.5);
+        let screen_orientation =
+            android_orientation_to_screen_angle(self.hover_orientation_rad);
+        let (radius_px, aspect, angle_rad) = hover_cursor_geometry(
+            self.hover_tilt_rad,
+            screen_orientation,
+            base_radius,
+            preset.aspect_ratio,
+            preset.angle_deg.to_radians(),
+            preset.id,
+        );
+        Some(crate::stylus::HoverCursor {
+            screen_x: self.hover_x,
+            screen_y: self.hover_y,
+            radius_px,
+            aspect,
+            angle_rad,
+        })
     }
 
     fn state_json(&self) -> String {
@@ -594,6 +701,14 @@ impl EngineState {
             messages: self.messages[start..].to_vec(),
             max_draw_layers: MAX_DRAW_LAYERS,
             draw_layer_count: self.doc.draw_layer_count(),
+            pressure_p1_x: self.stylus.pressure_p1[0],
+            pressure_p1_y: self.stylus.pressure_p1[1],
+            pressure_p2_x: self.stylus.pressure_p2[0],
+            pressure_p2_y: self.stylus.pressure_p2[1],
+            palm_mode: self.stylus.palm_mode,
+            side_button_action: self.stylus.side_button_action,
+            hover_cursor_enabled: self.stylus.hover_cursor_enabled,
+            predicted_active: !self.predicted.is_empty(),
         };
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
     }
@@ -602,14 +717,15 @@ impl EngineState {
         let (cx, cy) = self
             .viewport
             .screen_to_canvas(x, y, self.doc.width, self.doc.height);
+        let raw = if pressure.is_finite() {
+            pressure.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         StrokePoint {
             x: cx,
             y: cy,
-            pressure: if pressure.is_finite() {
-                pressure.clamp(0.0, 1.0)
-            } else {
-                1.0
-            },
+            pressure: self.stylus_lut.map(raw),
         }
     }
 
@@ -655,7 +771,312 @@ impl EngineState {
         }
     }
 
+    fn begin_eraser_tip_override(&mut self, is_eraser_tip: bool) {
+        if !is_eraser_tip {
+            return;
+        }
+        if self.eraser_tip_override.is_none() {
+            self.eraser_tip_override = Some((self.brushes.selected(), self.tool));
+        }
+        let eraser = self.brushes.last_eraser();
+        self.brushes.select(eraser);
+        self.tool = Tool::Eraser;
+    }
+
+    fn end_eraser_tip_override(&mut self) {
+        if let Some((prev_brush, prev_tool)) = self.eraser_tip_override.take() {
+            self.brushes.select(prev_brush);
+            self.tool = prev_tool;
+            self.paint_dirty = true;
+        }
+    }
+
+    fn stylus_stroke_point(&self, s: &StylusSample) -> StrokePoint {
+        let (cx, cy) = self
+            .viewport
+            .screen_to_canvas(s.screen_x, s.screen_y, self.doc.width, self.doc.height);
+        let raw = if s.pressure.is_finite() {
+            s.pressure.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        StrokePoint {
+            x: cx,
+            y: cy,
+            pressure: self.stylus_lut.map(raw),
+        }
+    }
+
+    /// Applies one *real* (non-predicted) sample to tools / active stroke.
+    fn apply_stylus_real_sample(
+        &mut self,
+        action: u8,
+        point: StrokePoint,
+        tilt_rad: f32,
+        canvas_angle_rad: f32,
+    ) {
+        let tilt = if tilt_rad.is_finite() {
+            tilt_rad.clamp(0.0, std::f32::consts::FRAC_PI_2)
+        } else {
+            0.0
+        };
+        let angle = if canvas_angle_rad.is_finite() {
+            canvas_angle_rad
+        } else {
+            0.0
+        };
+        if self.tool == Tool::FloodFill {
+            if action == 0 {
+                let _ = self.flood_fill_at(
+                    point.x,
+                    point.y,
+                    self.color_argb,
+                    self.fill_tolerance,
+                    self.fill_sample_all_layers,
+                );
+            }
+            return;
+        }
+        if self.tool == Tool::Eyedropper {
+            if action == 0 {
+                if let Some(argb) = self
+                    .doc
+                    .sample_canvas_argb(point.x.floor() as i32, point.y.floor() as i32)
+                {
+                    self.color_argb = argb | 0xFF00_0000;
+                }
+            }
+            return;
+        }
+        if !self.doc.is_stroking() {
+            if action == 2 || action == 3 {
+                return;
+            }
+            let preset = *self.brushes.selected().preset();
+            let stab_level = if preset.id == BrushId::GPen {
+                0.0
+            } else {
+                self.doc.stabilizer_level
+            };
+            self.stabilizer.set_level(stab_level);
+            let (sp, spr) = self.stabilizer.begin(Vec2::new(point.x, point.y), point.pressure);
+            let filtered = StrokePoint {
+                x: sp.x,
+                y: sp.y,
+                pressure: spr,
+            };
+            let (size, opacity) = self.active_size_opacity();
+            match self.doc.begin_stroke_with_preset_tilt(
+                preset,
+                size,
+                opacity,
+                self.color_argb,
+                filtered,
+                tilt,
+                angle,
+            ) {
+                Ok(tiles) => {
+                    let layer_id = self.doc.active_layer_id;
+                    self.mark_tiles(layer_id, tiles);
+                    self.paint_dirty = true;
+                }
+                Err(msg) => {
+                    self.stabilizer.reset();
+                    self.push_message(msg);
+                }
+            }
+            return;
+        }
+        let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
+        let (sp, spr) = self
+            .stabilizer
+            .filter(Vec2::new(point.x, point.y), point.pressure);
+        let tiles = self.doc.stroke_to_stylus(
+            StrokePoint {
+                x: sp.x,
+                y: sp.y,
+                pressure: spr,
+            },
+            tilt,
+            angle,
+        );
+        self.mark_tiles(layer_id, tiles);
+        self.paint_dirty = true;
+    }
+
+    fn finish_stylus_stroke(&mut self, last_raw: Option<(Vec2, f32, f32, f32)>) {
+        if !self.doc.is_stroking() {
+            self.stabilizer.reset();
+            self.predicted.clear();
+            return;
+        }
+        let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
+        if let Some((xy, pressure, tilt, angle)) = last_raw {
+            for (tp, tpr) in self.stabilizer.finish(xy, pressure) {
+                self.doc.stroke_to_stylus(
+                    StrokePoint {
+                        x: tp.x,
+                        y: tp.y,
+                        pressure: tpr,
+                    },
+                    tilt,
+                    angle,
+                );
+            }
+        } else {
+            self.stabilizer.reset();
+        }
+        self.predicted.clear();
+        if self.doc.end_stroke().is_some() {
+            self.paint_dirty = true;
+            self.bump_layer_content_rev(layer_id);
+            self.schedule_autosave();
+        }
+    }
+
+    fn cancel_stylus_stroke(&mut self) {
+        self.stabilizer.reset();
+        self.predicted.clear();
+        let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
+        let tiles = self.doc.cancel_stroke();
+        self.mark_tiles(layer_id, tiles);
+    }
+
+    fn build_predicted_overlay(&mut self, samples: &[(StrokePoint, f32, f32)]) {
+        let preset = *self.brushes.selected().preset();
+        if preset.is_eraser
+            || matches!(self.tool, Tool::FloodFill | Tool::Eyedropper)
+            || !self.doc.is_stroking()
+        {
+            self.predicted.clear();
+            return;
+        }
+        let dabs = self.doc.predicted_dabs(samples);
+        if dabs.is_empty() {
+            self.predicted.clear();
+            return;
+        }
+        let (_, opacity) = self.active_size_opacity();
+        let mut out = Vec::with_capacity(dabs.len());
+        for d in dabs {
+            let map = tilt_mapping(
+                d.tilt_rad,
+                d.orientation_rad,
+                preset.aspect_ratio,
+                preset.angle_deg.to_radians(),
+                preset.id,
+            );
+            out.push(PredictedDab {
+                x: d.x,
+                y: d.y,
+                radius: (d.radius.max(0.05) * map.radius_scale).max(0.1),
+                aspect: map.aspect.clamp(0.05, 1.0),
+                angle_rad: if map.angle_rad.is_finite() {
+                    map.angle_rad
+                } else {
+                    0.0
+                },
+                hardness: (preset.hardness - map.softness).clamp(0.0, 1.0),
+                opacity: (opacity * preset.flow).clamp(0.0, 1.0),
+            });
+        }
+        let layer_id = self
+            .doc
+            .stroke
+            .as_ref()
+            .map(|s| s.layer_id)
+            .unwrap_or(self.doc.active_layer_id);
+        self.predicted.replace(layer_id, self.color_argb, out);
+    }
+
+    fn handle_stylus_batch(&mut self, action: u8, samples: Vec<StylusSample>, is_eraser_tip: bool) {
+        if action == 0 {
+            self.begin_eraser_tip_override(is_eraser_tip);
+        }
+        let has_real = samples.iter().any(|s| !s.is_predicted);
+        if has_real && !self.predicted.is_empty() {
+            self.predicted.clear();
+            self.paint_dirty = true;
+        }
+        let mut last_raw: Option<(Vec2, f32, f32, f32)> = None;
+        let mut predicted_samples: Vec<(StrokePoint, f32, f32)> = Vec::new();
+        for s in &samples {
+            let point = self.stylus_stroke_point(s);
+            let screen_angle = android_orientation_to_screen_angle(s.orientation_rad);
+            let canvas_angle =
+                screen_angle_to_canvas_angle(screen_angle, self.viewport.rotation);
+            let tilt = if s.tilt_rad.is_finite() {
+                s.tilt_rad.clamp(0.0, std::f32::consts::FRAC_PI_2)
+            } else {
+                0.0
+            };
+            if s.is_predicted {
+                predicted_samples.push((point, tilt, canvas_angle));
+                continue;
+            }
+            last_raw = Some((Vec2::new(point.x, point.y), point.pressure, tilt, canvas_angle));
+            self.apply_stylus_real_sample(action, point, tilt, canvas_angle);
+        }
+        if action == 2 {
+            self.finish_stylus_stroke(last_raw);
+            self.predicted.clear();
+        } else if action == 3 {
+            self.cancel_stylus_stroke();
+        } else if !predicted_samples.is_empty() && self.doc.is_stroking() {
+            self.build_predicted_overlay(&predicted_samples);
+            if !self.predicted.is_empty() {
+                self.paint_dirty = true;
+            }
+        }
+        if action == 2 || action == 3 {
+            self.end_eraser_tip_override();
+        }
+    }
+
+    fn handle_hover(
+        &mut self,
+        hovering: bool,
+        x: f32,
+        y: f32,
+        tilt_rad: f32,
+        orientation_rad: f32,
+    ) {
+        let was_visible = self.stylus.hover_cursor_enabled && self.hover_hovering;
+        self.hover_hovering = hovering;
+        if hovering {
+            let w = self.viewport.view_w;
+            let h = self.viewport.view_h;
+            let sx = if x.is_finite() { x } else { 0.0 };
+            let sy = if y.is_finite() { y } else { 0.0 };
+            self.hover_x = if w > 0.0 { sx.clamp(0.0, w) } else { sx };
+            self.hover_y = if h > 0.0 { sy.clamp(0.0, h) } else { sy };
+            self.hover_tilt_rad = if tilt_rad.is_finite() {
+                tilt_rad.clamp(0.0, std::f32::consts::FRAC_PI_2)
+            } else {
+                0.0
+            };
+            self.hover_orientation_rad = if orientation_rad.is_finite() {
+                let o = orientation_rad.rem_euclid(std::f32::consts::TAU);
+                if o > std::f32::consts::PI {
+                    o - std::f32::consts::TAU
+                } else {
+                    o
+                }
+            } else {
+                0.0
+            };
+        }
+        let visible = self.stylus.hover_cursor_enabled && self.hover_hovering;
+        if was_visible || visible {
+            self.paint_dirty = true;
+        }
+    }
+
     fn handle_touch(&mut self, action: u8, x: f32, y: f32, pressure: f32, _ts: u64) {
+        if !self.predicted.is_empty() {
+            self.predicted.clear();
+            self.paint_dirty = true;
+        }
         let point = self.stroke_point(x, y, pressure);
         if self.tool == Tool::FloodFill {
             if action == 0 {
@@ -839,11 +1260,13 @@ impl EngineState {
         }
         #[cfg(target_os = "android")]
         {
+            let hover = self.hover_cursor();
             let doc = &self.doc;
             let viewport = &self.viewport;
+            let predicted = &self.predicted;
             let dirty_tiles = &mut self.dirty_tiles;
             if let Some(renderer) = self.renderer.as_mut() {
-                match renderer.render(doc, viewport, dirty_tiles) {
+                match renderer.render(doc, viewport, dirty_tiles, predicted, hover) {
                     Ok(()) => {
                         self.paint_dirty = false;
                         self.force_paint_frames = self.force_paint_frames.saturating_sub(1);
@@ -874,8 +1297,11 @@ impl EngineState {
         self.project_path = path;
         self.layer_opacity_gesture = None;
         self.blend_preview_original = None;
-        self.content_revs.clear();
         self.stabilizer.reset();
+        self.predicted.clear();
+        self.hover_hovering = false;
+        self.eraser_tip_override = None;
+        self.content_revs.clear();
         self.invalidate_gpu();
         self.bump_all_content_revs();
         self.schedule_autosave();
@@ -1332,6 +1758,60 @@ impl EngineState {
             EngineCmd::QueryState { reply } => {
                 let _ = reply.send(self.state_json());
             }
+            EngineCmd::StylusBatch {
+                action,
+                samples,
+                is_eraser_tip,
+            } => {
+                self.handle_stylus_batch(action, samples, is_eraser_tip);
+            }
+            EngineCmd::Hover {
+                hovering,
+                x,
+                y,
+                tilt_rad,
+                orientation_rad,
+            } => {
+                self.handle_hover(hovering, x, y, tilt_rad, orientation_rad);
+            }
+            EngineCmd::SetPressureCurve {
+                p1x,
+                p1y,
+                p2x,
+                p2y,
+            } => {
+                self.stylus.pressure_p1 = [p1x, p1y];
+                self.stylus.pressure_p2 = [p2x, p2y];
+                self.stylus.sanitize();
+                self.stylus_lut = self.stylus.pressure_lut();
+                self.schedule_stylus_settings_save();
+                self.paint_dirty = true;
+            }
+            EngineCmd::AdjustBrushSizeByStep(delta_step) => {
+                let selected = self.brushes.selected();
+                let (size, opacity) = self.brushes.params(selected);
+                let next = adjust_size_by_step(size, delta_step);
+                self.brushes.set_params(selected, next, opacity);
+                self.schedule_brush_settings_save();
+                self.paint_dirty = true;
+            }
+            EngineCmd::SetStylusSettings {
+                palm_mode,
+                side_button_action,
+                hover_cursor_enabled,
+            } => {
+                let was_cursor = self.stylus.hover_cursor_enabled && self.hover_hovering;
+                self.stylus.palm_mode = palm_mode.min(1);
+                self.stylus.side_button_action = side_button_action.min(3);
+                self.stylus.hover_cursor_enabled = hover_cursor_enabled;
+                if !hover_cursor_enabled {
+                    self.hover_hovering = false;
+                }
+                self.schedule_stylus_settings_save();
+                if was_cursor || (hover_cursor_enabled && self.hover_cursor().is_some()) {
+                    self.paint_dirty = true;
+                }
+            }
             EngineCmd::AutosaveFinished(result) => match result {
                 Ok(()) => {
                     self.saved_seq += 1;
@@ -1392,6 +1872,12 @@ pub fn load_project_any(path: &Path) -> Result<(Document, Option<ProjectMeta>), 
 
 fn log_cmd(cmd: &EngineCmd) {
     match cmd {
+        EngineCmd::StylusBatch { action, samples, .. } => {
+            log::info!("cmd StylusBatch action={} samples={}", action, samples.len());
+        }
+        EngineCmd::Hover { hovering, .. } => {
+            log::info!("cmd Hover hovering={}", hovering);
+        }
         EngineCmd::Touch { action, x, y, pressure, timestamp_ms } => {
             if *action != 1 {
                 log::info!(
@@ -1504,6 +1990,11 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         .ok();
 
     let brushes = load_brush_registry(storage_dir.as_deref());
+    let stylus = storage_dir
+        .as_deref()
+        .map(load_stylus_settings)
+        .unwrap_or_default();
+    let stylus_lut = stylus.pressure_lut();
     let mut state = EngineState {
         doc,
         viewport: Viewport::default(),
@@ -1535,10 +2026,24 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         last_save_ok: true,
         saver_tx,
         saver_join,
+        stylus,
+        stylus_lut,
+        stylus_settings_dirty: false,
+        stylus_settings_due: None,
+        hover_hovering: false,
+        hover_x: 0.0,
+        hover_y: 0.0,
+        hover_tilt_rad: 0.0,
+        hover_orientation_rad: 0.0,
+        predicted: PredictedOverlay::default(),
+        eraser_tip_override: None,
     };
 
     'outer: loop {
-        let timeout = if state.autosave_due.is_some() || state.brush_settings_due.is_some() {
+        let timeout = if state.autosave_due.is_some()
+            || state.brush_settings_due.is_some()
+            || state.stylus_settings_due.is_some()
+        {
             Duration::from_millis(25)
         } else {
             Duration::from_millis(100)
@@ -1563,10 +2068,16 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
                 state.flush_brush_settings();
             }
         }
+        if let Some(due) = state.stylus_settings_due {
+            if Instant::now() >= due {
+                state.flush_stylus_settings();
+            }
+        }
     }
 
     // Ensure saver thread terminates if the loop ended without Shutdown.
     state.flush_brush_settings();
+    state.flush_stylus_settings();
     let _ = state.saver_tx.send(SaverMsg::Shutdown);
     if let Some(join) = state.saver_join.take() {
         let _ = join.join();

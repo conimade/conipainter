@@ -98,4 +98,39 @@ object ConiPainterJNI {
     @JvmStatic external fun nativeMergeVisibleLayers(): Boolean
     @JvmStatic external fun nativeClearLayer(layerId: Int): Boolean
     @JvmStatic external fun nativeRenderLayerThumbnail(layerId: Int, sizePx: Int): IntArray?
+
+    // ---------------------------------------------------------- v0.5 stylus & tablet
+
+    /**
+     * FR-501: batched historical + predicted stylus samples.
+     * packedSamples: 6 floats per sample [x, y, pressure, tilt, orientation, isPredicted].
+     */
+    @JvmStatic external fun nativeOnStylusBatchEvent(
+        action: Int,
+        packedSamples: FloatArray,
+        sampleCount: Int,
+        isEraserTip: Boolean
+    )
+
+    /** FR-504: stylus hover state in surface pixels + radians. */
+    @JvmStatic external fun nativeOnHoverEvent(
+        isHovering: Boolean,
+        screenX: Float,
+        screenY: Float,
+        tiltRad: Float,
+        orientationRad: Float
+    )
+
+    /** FR-502: cubic Bezier pressure curve control points. */
+    @JvmStatic external fun nativeSetPressureCurve(p1x: Float, p1y: Float, p2x: Float, p2y: Float)
+
+    /** FR-505: keyboard [ / ] brush size step. */
+    @JvmStatic external fun nativeAdjustBrushSizeByStep(deltaStep: Float)
+
+    /** FR-503/504: palm rejection mode (0 smart / 1 stylus-only), side button action, hover cursor. */
+    @JvmStatic external fun nativeSetStylusSettings(
+        palmMode: Int,
+        sideButtonAction: Int,
+        hoverCursorEnabled: Boolean
+    )
 }

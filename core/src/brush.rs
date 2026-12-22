@@ -52,6 +52,10 @@ pub struct Dab {
     pub y: f32,
     pub radius: f32,
     pub pressure: f32,
+    /// v0.5 stylus tilt (radians from screen normal, 0 = perpendicular).
+    pub tilt_rad: f32,
+    /// v0.5 ellipse orientation in canvas space (radians from +x).
+    pub orientation_rad: f32,
 }
 
 /// Legacy v0.2 pressure mapping (kept for API/test compatibility). New
@@ -84,6 +88,7 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 /// Incremental Catmull-Rom interpolator that emits dabs at the preset's
 /// spacing ratio of the current diameter. Residual arc length is carried
 /// across segments so spacing stays even and independent of event rate.
+#[derive(Clone)]
 pub struct StrokeInterpolator {
     points: Vec<StrokePoint>,
     base_size: f32,
@@ -91,6 +96,8 @@ pub struct StrokeInterpolator {
     last_x: f32,
     last_y: f32,
     carry: f32,
+    tilt_rad: f32,
+    orientation_rad: f32,
 }
 
 impl StrokeInterpolator {
@@ -101,7 +108,20 @@ impl StrokeInterpolator {
 
     /// Starts a stroke driven by a v0.3 brush preset.
     pub fn new_with_preset(p0: StrokePoint, base_size: f32, preset: BrushPreset) -> (Self, Dab) {
+        Self::new_with_preset_tilt(p0, base_size, preset, 0.0, 0.0)
+    }
+
+    /// v0.5: starts a stroke with stylus tilt/orientation for side shading.
+    pub fn new_with_preset_tilt(
+        p0: StrokePoint,
+        base_size: f32,
+        preset: BrushPreset,
+        tilt_rad: f32,
+        orientation_rad: f32,
+    ) -> (Self, Dab) {
         let base_size = base_size.clamp(1.0, 200.0);
+        let tilt_rad = sanitize_tilt(tilt_rad);
+        let orientation_rad = sanitize_orientation(orientation_rad);
         let diameter = preset.diameter_for(base_size, p0.pressure);
         let interpolator = Self {
             points: vec![p0],
@@ -110,14 +130,28 @@ impl StrokeInterpolator {
             last_x: p0.x,
             last_y: p0.y,
             carry: 0.0,
+            tilt_rad,
+            orientation_rad,
         };
         let first = Dab {
             x: p0.x,
             y: p0.y,
             pressure: p0.pressure.clamp(0.0, 1.0),
             radius: (diameter * 0.5).max(0.05),
+            tilt_rad,
+            orientation_rad,
         };
         (interpolator, first)
+    }
+
+    /// Updates the tilt/orientation used by subsequent pushed samples.
+    pub fn set_tilt(&mut self, tilt_rad: f32, orientation_rad: f32) {
+        self.tilt_rad = sanitize_tilt(tilt_rad);
+        self.orientation_rad = sanitize_orientation(orientation_rad);
+    }
+
+    pub fn tilt(&self) -> (f32, f32) {
+        (self.tilt_rad, self.orientation_rad)
     }
 
     pub fn last_point(&self) -> StrokePoint {
@@ -178,6 +212,8 @@ impl StrokeInterpolator {
                     y,
                     pressure: pressure.clamp(0.0, 1.0),
                     radius: (diameter * 0.5).max(0.05),
+                    tilt_rad: self.tilt_rad,
+                    orientation_rad: self.orientation_rad,
                 });
                 self.carry %= spacing;
             }
@@ -185,5 +221,23 @@ impl StrokeInterpolator {
 
         self.points.push(p);
         dabs
+    }
+}
+
+#[inline]
+fn sanitize_tilt(tilt_rad: f32) -> f32 {
+    if tilt_rad.is_finite() {
+        tilt_rad.clamp(0.0, std::f32::consts::FRAC_PI_2)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_orientation(orientation_rad: f32) -> f32 {
+    if orientation_rad.is_finite() {
+        orientation_rad.clamp(-std::f32::consts::PI, std::f32::consts::PI)
+    } else {
+        0.0
     }
 }

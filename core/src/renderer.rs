@@ -1,5 +1,6 @@
 use crate::document::Document;
 use crate::layer::argb_to_rgba;
+use crate::stylus::{HoverCursor, PredictedOverlay};
 use crate::tile::{TileCoord, TILE_SIZE, TILE_SIZE_I32};
 use crate::viewport::Viewport;
 use glow::HasContext;
@@ -181,6 +182,79 @@ void main() {
 }
 "#;
 
+const HOVER_VS: &str = r#"#version 300 es
+layout(location = 0) in vec2 aUnit;
+void main() {
+    gl_Position = vec4(aUnit * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+const HOVER_FS: &str = r#"#version 300 es
+precision highp float;
+uniform vec2 uCenter;
+uniform vec2 uRadii;
+uniform float uAngle;
+uniform float uViewH;
+out vec4 outColor;
+void main() {
+    vec2 p = vec2(gl_FragCoord.x, uViewH - gl_FragCoord.y) - uCenter;
+    float c = cos(uAngle);
+    float s = sin(uAngle);
+    float major = max(uRadii.x, 0.5);
+    float minor = max(uRadii.y, 0.5);
+    float u = dot(p, vec2(c, s)) / major;
+    float v = dot(p, vec2(-s, c)) / minor;
+    float f = length(vec2(u, v));
+    float grad = sqrt((u / major) * (u / major) + (v / minor) * (v / minor)) / max(f, 1e-4);
+    float sdf = (f - 1.0) / max(grad, 1e-4);
+    if (sdf >= 0.0 && sdf < 1.0) {
+        outColor = vec4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    if (sdf >= -1.0 && sdf < 0.0) {
+        outColor = vec4(1.0, 1.0, 1.0, 1.0);
+        return;
+    }
+    discard;
+}
+"#;
+
+const PRED_VS: &str = r#"#version 300 es
+layout(location = 0) in vec2 aUnit;
+uniform mat4 uMvp;
+uniform vec4 uDab;
+uniform float uAngle;
+out vec2 vLocal;
+void main() {
+    vec2 local = aUnit * 2.0 - 1.0;
+    vLocal = local;
+    float c = cos(uAngle);
+    float s = sin(uAngle);
+    vec2 axis = vec2(local.x * uDab.z, local.y * uDab.w);
+    vec2 canvasPos = uDab.xy + vec2(axis.x * c - axis.y * s, axis.x * s + axis.y * c);
+    gl_Position = uMvp * vec4(canvasPos, 0.0, 1.0);
+}
+"#;
+
+const PRED_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vLocal;
+uniform vec4 uColor;
+uniform float uHardness;
+uniform float uOpacity;
+out vec4 outColor;
+void main() {
+    float d = length(vLocal);
+    if (d > 1.0) discard;
+    float hard = clamp(uHardness, 0.0, 1.0);
+    float inner = min(hard * 0.98, 0.98);
+    float a = 1.0 - smoothstep(inner, 1.0, d);
+    float alpha = a * uColor.a * uOpacity;
+    if (alpha <= 0.001) discard;
+    outColor = vec4(uColor.rgb * alpha, alpha);
+}
+"#;
+
 fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> Result<glow::Program, String> {
     unsafe {
         let vs = gl.create_shader(glow::VERTEX_SHADER)?;
@@ -290,6 +364,8 @@ pub struct Renderer {
     checker_prog: glow::Program,
     blit_prog: glow::Program,
     blend_prog: glow::Program,
+    hover_prog: glow::Program,
+    pred_prog: glow::Program,
     /// Offscreen composite ping-pong targets (A/B, Stage 2). All scene
     /// drawing goes into one of them so the eyedropper can glReadPixels exact
     /// on-screen colours and blend modes can read/modify the destination.
@@ -297,6 +373,8 @@ pub struct Renderer {
     fbo_b: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
     /// Isolated single-layer target used as the blend shader source.
     layer_fbo: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
+    /// v0.5 FR-501 ephemeral predicted-stroke FBO, cleared every frame.
+    predicted_fbo: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
     front_is_b: bool,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
@@ -371,12 +449,27 @@ impl Renderer {
             }
         };
 
-        let result: Result<(glow::Program, glow::Program, glow::Program, glow::Program, glow::Program, glow::VertexArray, glow::Buffer), String> = (|| unsafe {
+        let result: Result<
+            (
+                glow::Program,
+                glow::Program,
+                glow::Program,
+                glow::Program,
+                glow::Program,
+                glow::Program,
+                glow::Program,
+                glow::VertexArray,
+                glow::Buffer,
+            ),
+            String,
+        > = (|| unsafe {
             let tile_prog = compile_program(&gl, TILE_VS, TILE_FS)?;
             let color_prog = compile_program(&gl, COLOR_VS, COLOR_FS)?;
             let checker_prog = compile_program(&gl, CHECKER_VS, CHECKER_FS)?;
             let blit_prog = compile_program(&gl, BLIT_VS, BLIT_FS)?;
             let blend_prog = compile_program(&gl, BLIT_VS, BLEND_FS)?;
+            let hover_prog = compile_program(&gl, HOVER_VS, HOVER_FS)?;
+            let pred_prog = compile_program(&gl, PRED_VS, PRED_FS)?;
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
             gl.bind_vertex_array(Some(vao));
@@ -392,11 +485,31 @@ impl Renderer {
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            Ok((tile_prog, color_prog, checker_prog, blit_prog, blend_prog, vao, vbo))
+            Ok((
+                tile_prog,
+                color_prog,
+                checker_prog,
+                blit_prog,
+                blend_prog,
+                hover_prog,
+                pred_prog,
+                vao,
+                vbo,
+            ))
         })();
 
         match result {
-            Ok((tile_prog, color_prog, checker_prog, blit_prog, blend_prog, vao, vbo)) => Ok(Self {
+            Ok((
+                tile_prog,
+                color_prog,
+                checker_prog,
+                blit_prog,
+                blend_prog,
+                hover_prog,
+                pred_prog,
+                vao,
+                vbo,
+            )) => Ok(Self {
                 egl,
                 display,
                 context,
@@ -408,9 +521,12 @@ impl Renderer {
                 checker_prog,
                 blit_prog,
                 blend_prog,
+                hover_prog,
+                pred_prog,
                 fbo: None,
                 fbo_b: None,
                 layer_fbo: None,
+                predicted_fbo: None,
                 front_is_b: false,
                 vao,
                 vbo,
@@ -467,13 +583,23 @@ impl Renderer {
         let w = self.surface_w.max(1);
         let h = self.surface_h.max(1);
         if let Some((_, _, fw, fh)) = self.fbo {
-            if fw == w && fh == h && self.fbo_b.is_some() && self.layer_fbo.is_some() {
+            if fw == w
+                && fh == h
+                && self.fbo_b.is_some()
+                && self.layer_fbo.is_some()
+                && self.predicted_fbo.is_some()
+            {
                 return Ok(());
             }
         }
         unsafe {
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            for slot in [&mut self.fbo, &mut self.fbo_b, &mut self.layer_fbo] {
+            for slot in [
+                &mut self.fbo,
+                &mut self.fbo_b,
+                &mut self.layer_fbo,
+                &mut self.predicted_fbo,
+            ] {
                 if let Some((fbo, tex, _, _)) = slot.take() {
                     self.gl.delete_framebuffer(fbo);
                     self.gl.delete_texture(tex);
@@ -482,9 +608,11 @@ impl Renderer {
             let (a_fbo, a_tex) = create_render_target(&self.gl, w, h)?;
             let (b_fbo, b_tex) = create_render_target(&self.gl, w, h)?;
             let (l_fbo, l_tex) = create_render_target(&self.gl, w, h)?;
+            let (p_fbo, p_tex) = create_render_target(&self.gl, w, h)?;
             self.fbo = Some((a_fbo, a_tex, w, h));
             self.fbo_b = Some((b_fbo, b_tex, w, h));
             self.layer_fbo = Some((l_fbo, l_tex, w, h));
+            self.predicted_fbo = Some((p_fbo, p_tex, w, h));
             self.front_is_b = false;
             self.gl.bind_texture(glow::TEXTURE_2D, None);
         }
@@ -546,6 +674,8 @@ impl Renderer {
         doc: &Document,
         viewport: &Viewport,
         dirty_tiles: &mut HashSet<(u32, TileCoord)>,
+        predicted: &PredictedOverlay,
+        hover: Option<HoverCursor>,
     ) -> Result<(), String> {
         if self.surface_w <= 0 || self.surface_h <= 0 {
             return Ok(());
@@ -569,6 +699,10 @@ impl Renderer {
             Some((f, t, _, _)) => (f, t),
             None => return Ok(()),
         };
+        let (pred_fbo, pred_tex) = match self.predicted_fbo {
+            Some((f, t, _, _)) => (f, t),
+            None => return Ok(()),
+        };
         let sw = self.surface_w;
         let sh = self.surface_h;
         let gl = &self.gl;
@@ -578,6 +712,49 @@ impl Renderer {
         let mvp = viewport.mvp(canvas_w, canvas_h).to_cols_array();
 
         unsafe {
+            // ---- v0.5 FR-501: ephemeral predicted-stroke FBO. Cleared and
+            // overwritten every frame so predicted overshoot leaves zero residue.
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(pred_fbo));
+            gl.viewport(0, 0, sw, sh);
+            gl.disable(glow::DEPTH_TEST);
+            gl.disable(glow::CULL_FACE);
+            gl.disable(glow::SCISSOR_TEST);
+            gl.disable(glow::BLEND);
+            gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+            if !predicted.is_empty() {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.use_program(Some(self.pred_prog));
+                gl.bind_vertex_array(Some(self.vao));
+                gl.active_texture(glow::TEXTURE0);
+                let loc_p_mvp = gl.get_uniform_location(self.pred_prog, "uMvp");
+                gl.uniform_matrix_4_f32_slice(loc_p_mvp.as_ref(), false, &mvp);
+                let loc_p_dab = gl.get_uniform_location(self.pred_prog, "uDab");
+                let loc_p_angle = gl.get_uniform_location(self.pred_prog, "uAngle");
+                let loc_p_color = gl.get_uniform_location(self.pred_prog, "uColor");
+                let loc_p_hard = gl.get_uniform_location(self.pred_prog, "uHardness");
+                let loc_p_op = gl.get_uniform_location(self.pred_prog, "uOpacity");
+                let [pr, pg, pb, pa] = argb_to_rgba(predicted.color_argb);
+                gl.uniform_4_f32(
+                    loc_p_color.as_ref(),
+                    pr as f32 / 255.0,
+                    pg as f32 / 255.0,
+                    pb as f32 / 255.0,
+                    pa as f32 / 255.0,
+                );
+                for dab in &predicted.dabs {
+                    let major = dab.radius.max(0.1);
+                    let minor = (major * dab.aspect.clamp(0.05, 1.0)).max(0.05);
+                    gl.uniform_4_f32(loc_p_dab.as_ref(), dab.x, dab.y, major, minor);
+                    gl.uniform_1_f32(loc_p_angle.as_ref(), dab.angle_rad);
+                    gl.uniform_1_f32(loc_p_hard.as_ref(), dab.hardness);
+                    gl.uniform_1_f32(loc_p_op.as_ref(), dab.opacity);
+                    gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                }
+                gl.disable(glow::BLEND);
+            }
+
             // ---- Stage 1: viewport backdrop + paper into composite A
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo_a));
             gl.viewport(0, 0, sw, sh);
@@ -782,6 +959,35 @@ impl Renderer {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(front_tex));
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
+
+            // ---- v0.5 FR-501: overlay predicted dabs on top of the composite
+            if !predicted.is_empty() {
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.use_program(Some(self.blit_prog));
+                gl.uniform_1_i32(loc_blit.as_ref(), 0);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(pred_tex));
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            }
+
+            // ---- v0.5 FR-504: GPU hover cursor (1px dual-color tip outline)
+            // drawn after Stage 3 composite, in 1:1 screen pixels.
+            if let Some(cursor) = hover {
+                gl.disable(glow::BLEND);
+                gl.use_program(Some(self.hover_prog));
+                let loc_h_center = gl.get_uniform_location(self.hover_prog, "uCenter");
+                let loc_h_radii = gl.get_uniform_location(self.hover_prog, "uRadii");
+                let loc_h_angle = gl.get_uniform_location(self.hover_prog, "uAngle");
+                let loc_h_h = gl.get_uniform_location(self.hover_prog, "uViewH");
+                let major = cursor.radius_px.max(0.5);
+                let minor = (major * cursor.aspect.clamp(0.05, 1.0)).max(0.5);
+                gl.uniform_2_f32(loc_h_center.as_ref(), cursor.screen_x, cursor.screen_y);
+                gl.uniform_2_f32(loc_h_radii.as_ref(), major, minor);
+                gl.uniform_1_f32(loc_h_angle.as_ref(), cursor.angle_rad);
+                gl.uniform_1_f32(loc_h_h.as_ref(), sh as f32);
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            }
             gl.bind_vertex_array(None);
             gl.bind_texture(glow::TEXTURE_2D, None);
 
@@ -800,12 +1006,19 @@ impl Drop for Renderer {
         unsafe {
             self.clear_tile_cache();
             let gl = &self.gl;
-            for slot in [&mut self.fbo, &mut self.fbo_b, &mut self.layer_fbo] {
+            for slot in [
+                &mut self.fbo,
+                &mut self.fbo_b,
+                &mut self.layer_fbo,
+                &mut self.predicted_fbo,
+            ] {
                 if let Some((fbo, tex, _, _)) = slot.take() {
                     gl.delete_framebuffer(fbo);
                     gl.delete_texture(tex);
                 }
             }
+            gl.delete_program(self.hover_prog);
+            gl.delete_program(self.pred_prog);
             gl.delete_program(self.blend_prog);
             gl.delete_program(self.blit_prog);
             gl.delete_program(self.tile_prog);

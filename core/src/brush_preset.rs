@@ -263,6 +263,16 @@ pub fn size_to_slider_t(size: f32) -> f32 {
     }
 }
 
+/// v0.5 keyboard [ / ] shortcut: increments brush size by 10% per step
+/// (at least 1 px) and clamps to the valid 1..200 px brush range.
+#[inline]
+pub fn adjust_size_by_step(size: f32, delta_step: f32) -> f32 {
+    let s = if size.is_finite() { size.clamp(1.0, 200.0) } else { 1.0 };
+    let delta = if delta_step.is_finite() { delta_step } else { 0.0 };
+    let step = (s * 0.10).max(1.0);
+    (s + step * delta).clamp(1.0, 200.0)
+}
+
 /// Per-brush memory of user-adjusted (size, opacity) plus the current
 /// selection. Stored in a standalone non-destructive JSON settings file so
 /// the v0.2 project format stays byte-compatible.

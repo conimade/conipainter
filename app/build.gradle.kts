@@ -12,8 +12,8 @@ android {
         applicationId = "com.conipainter.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "0.4.0"
+        versionCode = 5
+        versionName = "0.5.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -77,5 +77,6 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.input:input-motionprediction:1.0.1")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

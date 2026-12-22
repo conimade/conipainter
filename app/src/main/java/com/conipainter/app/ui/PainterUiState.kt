@@ -24,6 +24,14 @@ enum class ActiveSlider { None, Size, Opacity }
  * through EngineController snapshots.
  */
 class PainterUiState(val controller: EngineController, val compact: Boolean) {
+    companion object {
+        const val COLOR_FLOAT_W = 240f
+        const val COLOR_FLOAT_H = 314f
+        const val LAYER_FLOAT_W = 280f
+        const val LAYER_FLOAT_H = 440f
+        const val SNAP_EDGE_DP = 24f
+    }
+
     var activeSlider by mutableStateOf(ActiveSlider.None)
         private set
     private var liveSize by mutableFloatStateOf(24f)
@@ -58,6 +66,91 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
 
     // --- v0.3 ColorDrop drag-to-fill + 0.4s tolerance bar ---
     var colorDropActive by mutableStateOf(false)
+
+    // --- v0.5 tablet & stylus (FR-503/504/505) ---
+    /** True while a stylus is hovering, drawing, or inside the 350 ms cooldown. */
+    var stylusActive by mutableStateOf(false)
+    var stylusSettingsOpen by mutableStateOf(false)
+    /** Pure-canvas fullscreen (180 ms fade) hides all chrome and system bars. */
+    var fullscreen by mutableStateOf(false)
+    /** Hardware keyboard Space held -> drag pans the viewport. */
+    var spaceHeld by mutableStateOf(false)
+    /** Floating (detached) colour wheel window. */
+    var colorFloating by mutableStateOf(false)
+    var colorFloatX by mutableFloatStateOf(0f)
+    var colorFloatY by mutableFloatStateOf(0f)
+    /** Floating (detached) layer panel window. */
+    var layerFloating by mutableStateOf(false)
+    var layerFloatX by mutableFloatStateOf(0f)
+    var layerFloatY by mutableFloatStateOf(0f)
+
+    fun toggleFullscreen() {
+        fullscreen = !fullscreen
+        if (fullscreen) {
+            colorPopupOpen = false
+            colorFloating = false
+            stylusSettingsOpen = false
+        }
+    }
+
+    fun detachColorPanel(x: Float, y: Float) {
+        colorFloating = true
+        colorPopupOpen = true
+        colorFloatX = x
+        colorFloatY = y
+    }
+
+    fun dockColorPanel() {
+        colorFloating = false
+    }
+
+    fun detachLayerPanel(x: Float, y: Float) {
+        layerFloating = true
+        layerFloatX = x
+        layerFloatY = y
+    }
+
+    fun dockLayerPanel() {
+        layerFloating = false
+        layerPanelOpen = true
+    }
+
+    fun clampFloatingPanels(screenW: Float, screenH: Float) {
+        if (colorFloating) {
+            val maxX = (screenW - COLOR_FLOAT_W).coerceAtLeast(0f)
+            val maxY = (screenH - COLOR_FLOAT_H).coerceAtLeast(0f)
+            colorFloatX = colorFloatX.coerceIn(0f, maxX)
+            colorFloatY = colorFloatY.coerceIn(0f, maxY)
+        }
+        if (layerFloating) {
+            val maxX = (screenW - LAYER_FLOAT_W).coerceAtLeast(0f)
+            val maxY = (screenH - LAYER_FLOAT_H).coerceAtLeast(0f)
+            layerFloatX = layerFloatX.coerceIn(0f, maxX)
+            layerFloatY = layerFloatY.coerceIn(0f, maxY)
+        }
+    }
+
+    fun snapColorPanelIfNearEdge(screenW: Float): Boolean {
+        if (!colorFloating) return false
+        val right = screenW - (colorFloatX + COLOR_FLOAT_W)
+        if (colorFloatX < SNAP_EDGE_DP || right < SNAP_EDGE_DP) {
+            colorFloating = false
+            return true
+        }
+        return false
+    }
+
+    fun snapLayerPanelIfNearEdge(screenW: Float): Boolean {
+        if (!layerFloating) return false
+        val right = screenW - (layerFloatX + LAYER_FLOAT_W)
+        if (layerFloatX < SNAP_EDGE_DP || right < SNAP_EDGE_DP) {
+            layerFloating = false
+            layerPanelOpen = true
+            return true
+        }
+        return false
+    }
+
     var colorDropX by mutableFloatStateOf(0f)
     var colorDropY by mutableFloatStateOf(0f)
     var colorDropToleranceMode by mutableStateOf(false)

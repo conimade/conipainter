@@ -8,6 +8,7 @@ use crate::history::{
     FloodUndoStep, History, HistoryOp, TileSnapshot, UndoStep, MAX_UNDO_STEPS, TRIM_UNDO_STEPS,
 };
 use crate::layer::{argb_to_rgba, BlendMode, Layer};
+use crate::stylus::tilt_mapping;
 use crate::tile::{TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -581,6 +582,21 @@ impl Document {
         color_argb: u32,
         p: StrokePoint,
     ) -> Result<Vec<TileCoord>, String> {
+        self.begin_stroke_with_preset_tilt(preset, base_size, opacity, color_argb, p, 0.0, 0.0)
+    }
+
+    /// v0.5 FR-502: preset-driven stroke start carrying stylus tilt and
+    /// screen/canvas orientation. A zero tilt degrades to the regular tip.
+    pub fn begin_stroke_with_preset_tilt(
+        &mut self,
+        preset: BrushPreset,
+        base_size: f32,
+        opacity: f32,
+        color_argb: u32,
+        p: StrokePoint,
+        tilt_rad: f32,
+        orientation_rad: f32,
+    ) -> Result<Vec<TileCoord>, String> {
         let index = self.active_paint_index()?;
         let layer_id = self.layers[index].id;
         let tool = if preset.is_eraser {
@@ -588,7 +604,8 @@ impl Document {
         } else {
             Tool::Brush
         };
-        let (interp, first) = StrokeInterpolator::new_with_preset(p, base_size, preset);
+        let (interp, first) =
+            StrokeInterpolator::new_with_preset_tilt(p, base_size, preset, tilt_rad, orientation_rad);
         let mut stroke = ActiveStroke {
             layer_id,
             tool,
@@ -678,6 +695,39 @@ impl Document {
             }
         }
         stroke.touched_order
+    }
+
+    /// v0.5: feeds one sample with stylus tilt/orientation into the active
+    /// stroke. Mirrors `stroke_to` but updates the interpolator's tilt first.
+    pub fn stroke_to_stylus(
+        &mut self,
+        p: StrokePoint,
+        tilt_rad: f32,
+        orientation_rad: f32,
+    ) -> Vec<TileCoord> {
+        if let Some(stroke) = self.stroke.as_mut() {
+            stroke.interp.set_tilt(tilt_rad, orientation_rad);
+        } else {
+            return Vec::new();
+        }
+        self.stroke_to(p)
+    }
+
+    /// v0.5 FR-501: computes predicted preview dabs from a clone of the
+    /// active stroke interpolator. Never touches layer tiles, history or the
+    /// active stroke itself, so a predicted overshoot cannot leak into the
+    /// committed canvas.
+    pub fn predicted_dabs(&self, samples: &[(StrokePoint, f32, f32)]) -> Vec<Dab> {
+        let Some(stroke) = self.stroke.as_ref() else {
+            return Vec::new();
+        };
+        let mut interp = stroke.interp.clone();
+        let mut out = Vec::new();
+        for (p, tilt, orientation) in samples {
+            interp.set_tilt(*tilt, *orientation);
+            out.extend(interp.push_point(*p, 0.0));
+        }
+        out
     }
 
     pub fn is_stroking(&self) -> bool {
@@ -1427,9 +1477,23 @@ fn stamp_dab(
         // FR-402: alpha lock makes the eraser a no-op (never allocates tiles).
         return Vec::new();
     }
-    let radius = dab.radius.max(0.05);
-    let aspect = preset.aspect_ratio.clamp(0.05, 1.0);
-    let angle = preset.angle_deg.to_radians();
+    // v0.5 FR-502: tilt > 15 degrees on tilt-aware presets turns the tip into
+    // a broader, softer side-shading ellipse. tilt == 0 / NaN falls back to
+    // the preset's regular geometry without division by zero.
+    let tilt_map = tilt_mapping(
+        dab.tilt_rad,
+        dab.orientation_rad,
+        preset.aspect_ratio,
+        preset.angle_deg.to_radians(),
+        preset.id,
+    );
+    let radius = (dab.radius.max(0.05) * tilt_map.radius_scale).max(0.05);
+    let aspect = tilt_map.aspect.clamp(0.05, 1.0);
+    let angle = if tilt_map.angle_rad.is_finite() {
+        tilt_map.angle_rad
+    } else {
+        0.0
+    };
     let sin_a = angle.sin();
     let cos_a = angle.cos();
     let aa = 0.75_f32; // 1.5px antialiased edge ramp
@@ -1455,7 +1519,8 @@ fn stamp_dab(
 
     let soft_gaussian = preset.id == BrushId::SoftAirbrush;
     let gaussian_edge = (-3.5_f32).exp();
-    let hard_inner = (radius * preset.hardness).min(radius - aa).max(0.0);
+    let effective_hardness = (preset.hardness - tilt_map.softness).clamp(0.0, 1.0);
+    let hard_inner = (radius * effective_hardness).min(radius - aa).max(0.0);
     let edge_norm = (radius + aa - hard_inner).max(1e-4);
     let wet_edge = preset.wet_edge_strength.clamp(0.0, 1.0);
     let grain = preset.grain_amount.clamp(0.0, 1.0);
