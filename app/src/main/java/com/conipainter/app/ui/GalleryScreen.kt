@@ -1,6 +1,10 @@
 package com.conipainter.app.ui
 
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -35,6 +39,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -75,6 +80,7 @@ import com.conipainter.app.engine.ProjectStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -106,9 +112,48 @@ fun GalleryScreen(
     var renameTarget by remember { mutableStateOf<ProjectEntry?>(null) }
     var deleteTarget by remember { mutableStateOf<ProjectEntry?>(null) }
     var exportingPath by remember { mutableStateOf<String?>(null) }
+    var importing by remember { mutableStateOf(false) }
 
     fun reload() {
         reloadTick++
+    }
+
+    val importPsdLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null && !importing) {
+            importing = true
+            scope.launch {
+                val importedPath = withContext(Dispatchers.IO) {
+                    val tmp = File(context.cacheDir, "coni_import_${System.currentTimeMillis()}.psd")
+                    try {
+                        val copied = runCatching {
+                            context.contentResolver.openInputStream(uri)?.use { input ->
+                                tmp.outputStream().use { output -> input.copyTo(output) }
+                                true
+                            } ?: false
+                        }.getOrDefault(false)
+                        if (!copied) {
+                            null
+                        } else {
+                            val rawName = queryDisplayName(context, uri) ?: "导入的 PSD"
+                            val name = rawName.substringBeforeLast('.').ifBlank { "导入的 PSD" }.take(48)
+                            ProjectStore.importPsd(context, tmp.absolutePath, name)
+                        }
+                    } finally {
+                        tmp.delete()
+                    }
+                }
+                importing = false
+                if (importedPath != null) {
+                    reload()
+                    onNotify("已导入 PSD")
+                    onOpenProject(importedPath)
+                } else {
+                    onNotify("导入 PSD 失败：文件无效或格式暂不支持")
+                }
+            }
+        }
     }
 
     LaunchedEffect(version, reloadTick) {
@@ -140,6 +185,48 @@ fun GalleryScreen(
                     maxLines = 1
                 )
                 Spacer(Modifier.weight(1f))
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0x16FFFFFF))
+                        .border(1.dp, CpColors.Stroke, RoundedCornerShape(10.dp))
+                        .clickable(enabled = !importing) {
+                            importPsdLauncher.launch(
+                                arrayOf(
+                                    "image/vnd.adobe.photoshop",
+                                    "image/x-photoshop",
+                                    "image/*",
+                                    "application/octet-stream"
+                                )
+                            )
+                        }
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (importing) {
+                        CircularProgressIndicator(
+                            color = CpColors.Accent,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(15.dp)
+                        )
+                    } else {
+                        Icon(
+                            Icons.Rounded.FileUpload,
+                            contentDescription = "导入 PSD",
+                            tint = CpColors.TextPrimary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        if (importing) "导入中" else if (compact) "导入" else "导入 PSD",
+                        color = CpColors.TextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(10.dp))
@@ -216,6 +303,16 @@ fun GalleryScreen(
                                             exportingPath = entry.path
                                             scope.launch {
                                                 val msg = GalleryExport.exportProject(context, entry.path)
+                                                exportingPath = null
+                                                if (msg != null) onNotify(msg)
+                                            }
+                                        }
+                                    },
+                                    onExportPsd = {
+                                        if (exportingPath == null) {
+                                            exportingPath = entry.path
+                                            scope.launch {
+                                                val msg = GalleryExport.exportProjectPsd(context, entry.path)
                                                 exportingPath = null
                                                 if (msg != null) onNotify(msg)
                                             }
@@ -298,6 +395,17 @@ fun GalleryScreen(
     }
 }
 
+private fun queryDisplayName(context: android.content.Context, uri: Uri): String? {
+    var name: String? = null
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+        if (c.moveToFirst()) {
+            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0) name = c.getString(idx)
+        }
+    }
+    return name
+}
+
 @Composable
 private fun EmptyGallery(onNew: () -> Unit, modifier: Modifier = Modifier) {
     Column(modifier.padding(28.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -365,6 +473,7 @@ private fun ProjectCard(
     onRename: () -> Unit,
     onDuplicate: () -> Unit,
     onExport: () -> Unit,
+    onExportPsd: () -> Unit,
     onDelete: () -> Unit
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -482,6 +591,18 @@ private fun ProjectCard(
                             )
                         },
                         onClick = { menuOpen = false; onExport() }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出 PSD 到下载", color = CpColors.TextPrimary) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.FileDownload,
+                                contentDescription = null,
+                                tint = CpColors.TextSecondary,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        },
+                        onClick = { menuOpen = false; onExportPsd() }
                     )
                     DropdownMenuItem(
                         text = { Text("删除工程", color = CpColors.Danger) },

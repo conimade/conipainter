@@ -45,6 +45,7 @@ import com.conipainter.app.engine.EngineController
 import com.conipainter.app.engine.ProjectStore
 import com.conipainter.app.ui.ActiveSlider
 import com.conipainter.app.ui.BrushPreviewRing
+import com.conipainter.app.ui.ColorDropOverlay
 import com.conipainter.app.ui.CompactPainterScreen
 import com.conipainter.app.ui.ConiPainterTheme
 import com.conipainter.app.ui.GalleryScreen
@@ -371,6 +372,9 @@ private fun CanvasRoute(
             if (ui.loupeVisible) {
                 MagnifierOverlay(ui = ui, modifier = Modifier.fillMaxSize())
             }
+
+            // FR-304 ColorDrop drag avatar + 0.4s stationary tolerance bar.
+            ColorDropOverlay(ui = ui, modifier = Modifier.fillMaxSize())
         }
     }
 }

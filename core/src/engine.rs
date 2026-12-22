@@ -1,4 +1,5 @@
 use crate::brush::{StrokePoint, Tool};
+use crate::brush_preset::{BrushId, BrushPresetRegistry, BrushRegistryData, PRESETS};
 use crate::document::{Document, MAX_DRAW_LAYERS};
 use crate::project;
 use crate::project_v2::{self, ProjectMeta, ProjectSnapshot};
@@ -35,6 +36,18 @@ pub enum EngineCmd {
     SampleColor { x: f32, y: f32, reply: Sender<i32> },
     SetToolType(u8),
     SetBrushParams { size: f32, opacity: f32, argb: u32 },
+    SelectBrushPreset { brush_id: u32 },
+    ResetBrushPreset { brush_id: u32 },
+    GetBrushPresetParams { brush_id: u32, reply: Sender<Vec<f32>> },
+    SetFillOptions { tolerance: f32, sample_all_layers: bool },
+    FloodFillAtCanvas {
+        canvas_x: f32,
+        canvas_y: f32,
+        argb: u32,
+        tolerance: f32,
+        sample_all_layers: bool,
+        reply: Sender<i32>,
+    },
     AddLayer { reply: Sender<i32> },
     DeleteLayer { id: u32, reply: Sender<bool> },
     SelectLayer { id: u32 },
@@ -48,6 +61,7 @@ pub enum EngineCmd {
     SaveProject { path: String, reply: Sender<bool> },
     LoadProject { path: String, reply: Sender<bool> },
     ExportPng { path: String, reply: Sender<bool> },
+    ExportPsd { path: String, reply: Sender<bool> },
     FlushAutosave { reply: Sender<bool> },
     TrimMemory { level: i32 },
     QueryState { reply: Sender<String> },
@@ -88,6 +102,49 @@ pub fn set_storage_dir(dir: String) {
 
 pub fn storage_dir() -> Option<PathBuf> {
     STORAGE_DIR.lock().clone().map(PathBuf::from)
+}
+
+const BRUSH_SETTINGS_FILE: &str = "brush_presets.json";
+
+fn load_brush_registry(storage_dir: Option<&Path>) -> BrushPresetRegistry {
+    let Some(dir) = storage_dir else {
+        return BrushPresetRegistry::new();
+    };
+    let path = dir.join(BRUSH_SETTINGS_FILE);
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return BrushPresetRegistry::new();
+    };
+    match serde_json::from_str::<BrushRegistryData>(&text) {
+        Ok(data) => BrushPresetRegistry::from_data(data),
+        Err(_) => BrushPresetRegistry::new(),
+    }
+}
+
+fn save_brush_registry_atomic(dir: &Path, registry: &BrushPresetRegistry) -> bool {
+    let json = match serde_json::to_string_pretty(&registry.to_data()) {
+        Ok(j) => j,
+        Err(_) => return false,
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let path = dir.join(BRUSH_SETTINGS_FILE);
+    let tmp = dir.join(format!("{}.tmp", BRUSH_SETTINGS_FILE));
+    {
+        use std::io::Write;
+        let Ok(mut file) = std::fs::File::create(&tmp) else {
+            return false;
+        };
+        if file.write_all(json.as_bytes()).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+        if file.sync_all().is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return false;
+        }
+    }
+    std::fs::rename(&tmp, &path).is_ok()
 }
 
 /// Legacy entry point kept for the v0.1 JNI contract.
@@ -181,6 +238,18 @@ struct LayerUi {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct BrushPresetUi {
+    id: u32,
+    name: String,
+    is_eraser: bool,
+    size: f32,
+    opacity: f32,
+    default_size: f32,
+    default_opacity: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct UiSnapshot {
     canvas_width: u32,
     canvas_height: u32,
@@ -192,6 +261,10 @@ struct UiSnapshot {
     eraser_opacity: f32,
     active_size: f32,
     active_opacity: f32,
+    brush_preset: u8,
+    brush_presets: Vec<BrushPresetUi>,
+    fill_tolerance: f32,
+    fill_sample_all_layers: bool,
     color_argb: u32,
     /// Panel order: top layer first, background paper last.
     layers: Vec<LayerUi>,
@@ -221,10 +294,11 @@ struct EngineState {
     doc: Document,
     viewport: Viewport,
     tool: Tool,
-    brush_size: f32,
-    brush_opacity: f32,
-    eraser_size: f32,
-    eraser_opacity: f32,
+    brushes: BrushPresetRegistry,
+    fill_tolerance: f32,
+    fill_sample_all_layers: bool,
+    brush_settings_dirty: bool,
+    brush_settings_due: Option<Instant>,
     color_argb: u32,
     stabilizer: StrokeStabilizer,
     project_path: Option<PathBuf>,
@@ -349,14 +423,44 @@ impl EngineState {
     }
 
     fn active_size_opacity(&self) -> (f32, f32) {
-        match self.tool {
-            Tool::Brush => (self.brush_size, self.brush_opacity),
-            Tool::Eraser => (self.eraser_size, self.eraser_opacity),
+        self.brushes.active_params()
+    }
+
+    fn schedule_brush_settings_save(&mut self) {
+        self.brush_settings_dirty = true;
+        self.brush_settings_due = Some(Instant::now() + Duration::from_millis(400));
+    }
+
+    fn flush_brush_settings(&mut self) {
+        if !self.brush_settings_dirty {
+            return;
+        }
+        self.brush_settings_dirty = false;
+        self.brush_settings_due = None;
+        if let Some(dir) = self.storage_dir.clone() {
+            let _ = save_brush_registry_atomic(&dir, &self.brushes);
         }
     }
 
     fn state_json(&self) -> String {
         let (active_size, active_opacity) = self.active_size_opacity();
+        let (brush_size, brush_opacity) = self.brushes.params(self.brushes.last_brush());
+        let (eraser_size, eraser_opacity) = self.brushes.params(self.brushes.last_eraser());
+        let brush_presets = PRESETS
+            .iter()
+            .map(|p| {
+                let (size, opacity) = self.brushes.params(p.id);
+                BrushPresetUi {
+                    id: p.id.as_u32(),
+                    name: p.name.to_string(),
+                    is_eraser: p.is_eraser,
+                    size,
+                    opacity,
+                    default_size: p.default_size,
+                    default_opacity: p.default_opacity,
+                }
+            })
+            .collect();
         let layers = self
             .doc
             .layers
@@ -380,12 +484,16 @@ impl EngineState {
             canvas_height: self.doc.height,
             dpi: self.doc.dpi,
             tool: self.tool as u8,
-            brush_size: self.brush_size,
-            brush_opacity: self.brush_opacity,
-            eraser_size: self.eraser_size,
-            eraser_opacity: self.eraser_opacity,
+            brush_size,
+            brush_opacity,
+            eraser_size,
+            eraser_opacity,
             active_size,
             active_opacity,
+            brush_preset: self.brushes.selected().as_u32() as u8,
+            brush_presets,
+            fill_tolerance: self.fill_tolerance,
+            fill_sample_all_layers: self.fill_sample_all_layers,
             color_argb: self.color_argb,
             layers,
             active_layer_id: self.doc.active_layer_id,
@@ -441,14 +549,74 @@ impl EngineState {
         self.paint_dirty = true;
     }
 
+    fn flood_fill_at(
+        &mut self,
+        canvas_x: f32,
+        canvas_y: f32,
+        argb: u32,
+        tolerance: f32,
+        sample_all_layers: bool,
+    ) -> i32 {
+        if self.doc.is_stroking() {
+            let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
+            let tiles = self.doc.cancel_stroke();
+            self.mark_tiles(layer_id, tiles);
+        }
+        match self
+            .doc
+            .flood_fill(canvas_x, canvas_y, argb, tolerance, sample_all_layers)
+        {
+            Ok(result) => {
+                if !result.touched_tiles.is_empty() {
+                    self.mark_tiles(result.layer_id, result.touched_tiles);
+                    self.schedule_autosave();
+                }
+                result.elapsed_ms as i32
+            }
+            Err(msg) => {
+                self.push_message(msg);
+                -1
+            }
+        }
+    }
+
     fn handle_touch(&mut self, action: u8, x: f32, y: f32, pressure: f32, _ts: u64) {
         let point = self.stroke_point(x, y, pressure);
+        if self.tool == Tool::FloodFill {
+            if action == 0 {
+                let _ = self.flood_fill_at(
+                    point.x,
+                    point.y,
+                    self.color_argb,
+                    self.fill_tolerance,
+                    self.fill_sample_all_layers,
+                );
+            }
+            return;
+        }
+        if self.tool == Tool::Eyedropper {
+            if action == 0 {
+                if let Some(argb) = self
+                    .doc
+                    .sample_canvas_argb(point.x.floor() as i32, point.y.floor() as i32)
+                {
+                    self.color_argb = argb | 0xFF00_0000;
+                }
+            }
+            return;
+        }
         match action {
             0 => {
                 if self.doc.is_stroking() {
                     return;
                 }
-                self.stabilizer.set_level(self.doc.stabilizer_level);
+                let preset = *self.brushes.selected().preset();
+                let stab_level = if preset.id == BrushId::GPen {
+                    0.0
+                } else {
+                    self.doc.stabilizer_level
+                };
+                self.stabilizer.set_level(stab_level);
                 let (sp, spr) = self.stabilizer.begin(Vec2::new(point.x, point.y), point.pressure);
                 let filtered = StrokePoint {
                     x: sp.x,
@@ -456,10 +624,13 @@ impl EngineState {
                     pressure: spr,
                 };
                 let (size, opacity) = self.active_size_opacity();
-                match self
-                    .doc
-                    .begin_stroke(self.tool, size, opacity, self.color_argb, filtered)
-                {
+                match self.doc.begin_stroke_with_preset(
+                    preset,
+                    size,
+                    opacity,
+                    self.color_argb,
+                    filtered,
+                ) {
                     Ok(tiles) => {
                         let layer_id = self.doc.active_layer_id;
                         self.mark_tiles(layer_id, tiles);
@@ -709,24 +880,82 @@ impl EngineState {
                 let _ = reply.send(color as i32);
             }
             EngineCmd::SetToolType(tool_type) => {
-                self.tool = Tool::from_u8(tool_type);
-            }
-            EngineCmd::SetBrushParams { size, opacity, argb } => {
-                let size = if size.is_finite() { size.clamp(1.0, 200.0) } else { 24.0 };
-                let opacity = if opacity.is_finite() { opacity.clamp(0.0, 1.0) } else { 1.0 };
-                match self.tool {
+                let tool = Tool::from_u8(tool_type);
+                self.tool = tool;
+                match tool {
                     Tool::Brush => {
-                        self.brush_size = size;
-                        self.brush_opacity = opacity;
+                        let id = self.brushes.last_brush();
+                        self.brushes.select(id);
+                        self.schedule_brush_settings_save();
                     }
                     Tool::Eraser => {
-                        self.eraser_size = size;
-                        self.eraser_opacity = opacity;
+                        let id = self.brushes.last_eraser();
+                        self.brushes.select(id);
+                        self.schedule_brush_settings_save();
                     }
+                    Tool::Eyedropper | Tool::FloodFill => {}
                 }
+            }
+            EngineCmd::SetBrushParams { size, opacity, argb } => {
+                let selected = self.brushes.selected();
+                self.brushes.set_params(selected, size, opacity);
                 if argb != 0 {
                     self.color_argb = argb;
                 }
+                self.schedule_brush_settings_save();
+            }
+            EngineCmd::SelectBrushPreset { brush_id } => {
+                if let Some(id) = BrushId::from_u32(brush_id) {
+                    self.brushes.select(id);
+                    self.tool = if id.preset().is_eraser {
+                        Tool::Eraser
+                    } else {
+                        Tool::Brush
+                    };
+                    self.schedule_brush_settings_save();
+                }
+            }
+            EngineCmd::ResetBrushPreset { brush_id } => {
+                if let Some(id) = BrushId::from_u32(brush_id) {
+                    self.brushes.reset(id);
+                    self.schedule_brush_settings_save();
+                }
+            }
+            EngineCmd::GetBrushPresetParams { brush_id, reply } => {
+                let result = match BrushId::from_u32(brush_id) {
+                    Some(id) => {
+                        let (size, opacity) = self.brushes.params(id);
+                        vec![size, opacity]
+                    }
+                    None => Vec::new(),
+                };
+                let _ = reply.send(result);
+            }
+            EngineCmd::SetFillOptions { tolerance, sample_all_layers } => {
+                self.fill_tolerance = if tolerance.is_finite() {
+                    tolerance.clamp(0.0, 1.0)
+                } else {
+                    0.2
+                };
+                self.fill_sample_all_layers = sample_all_layers;
+            }
+            EngineCmd::FloodFillAtCanvas {
+                canvas_x,
+                canvas_y,
+                argb,
+                tolerance,
+                sample_all_layers,
+                reply,
+            } => {
+                let color = if (argb >> 24) == 0 { argb | 0xFF00_0000 } else { argb };
+                let result = self.flood_fill_at(
+                    canvas_x,
+                    canvas_y,
+                    color,
+                    tolerance,
+                    sample_all_layers,
+                );
+                let _ = reply.send(result);
             }
             EngineCmd::AddLayer { reply } => {
                 let result = match self.doc.add_layer() {
@@ -853,6 +1082,18 @@ impl EngineState {
                     }
                 }
             }
+            EngineCmd::ExportPsd { path, reply } => {
+                let result = crate::psd::export_psd(&PathBuf::from(&path), &self.doc);
+                match result {
+                    Ok(()) => {
+                        let _ = reply.send(true);
+                    }
+                    Err(err) => {
+                        self.push_message(format!("导出 PSD 失败: {}", err));
+                        let _ = reply.send(false);
+                    }
+                }
+            }
             EngineCmd::FlushAutosave { reply } => {
                 let ok = self.flush_autosave_sync();
                 let _ = reply.send(ok);
@@ -968,6 +1209,7 @@ fn log_cmd(cmd: &EngineCmd) {
         EngineCmd::SaveProject { .. } => log::info!("cmd SaveProject"),
         EngineCmd::LoadProject { .. } => log::info!("cmd LoadProject"),
         EngineCmd::ExportPng { .. } => log::info!("cmd ExportPng"),
+        EngineCmd::ExportPsd { .. } => log::info!("cmd ExportPsd"),
         EngineCmd::FlushAutosave { .. } => log::info!("cmd FlushAutosave"),
         EngineCmd::TrimMemory { level } => log::info!("cmd TrimMemory {}", level),
         EngineCmd::CloseProject { .. } => log::info!("cmd CloseProject"),
@@ -1035,14 +1277,16 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         })
         .ok();
 
+    let brushes = load_brush_registry(storage_dir.as_deref());
     let mut state = EngineState {
         doc,
         viewport: Viewport::default(),
         tool: Tool::Brush,
-        brush_size: 24.0,
-        brush_opacity: 1.0,
-        eraser_size: 40.0,
-        eraser_opacity: 1.0,
+        brushes,
+        fill_tolerance: 0.2,
+        fill_sample_all_layers: true,
+        brush_settings_dirty: false,
+        brush_settings_due: None,
         color_argb: 0xFF1E1E24,
         stabilizer: StrokeStabilizer::new(),
         project_path,
@@ -1065,7 +1309,7 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
     };
 
     'outer: loop {
-        let timeout = if state.autosave_due.is_some() {
+        let timeout = if state.autosave_due.is_some() || state.brush_settings_due.is_some() {
             Duration::from_millis(25)
         } else {
             Duration::from_millis(100)
@@ -1085,9 +1329,15 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
             Err(RecvTimeoutError::Disconnected) => break 'outer,
         }
         state.check_autosave();
+        if let Some(due) = state.brush_settings_due {
+            if Instant::now() >= due {
+                state.flush_brush_settings();
+            }
+        }
     }
 
     // Ensure saver thread terminates if the loop ended without Shutdown.
+    state.flush_brush_settings();
     let _ = state.saver_tx.send(SaverMsg::Shutdown);
     if let Some(join) = state.saver_join.take() {
         let _ = join.join();

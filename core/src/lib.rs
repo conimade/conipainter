@@ -1,4 +1,4 @@
-//! ConiPainter v0.2 Rust core engine.
+//! ConiPainter v0.3 Rust core engine.
 //!
 //! Layers:
 //! - sparse 256x256 tile storage with Arc<TileData> copy-on-write history
@@ -10,12 +10,15 @@
 //! - Android JNI bridge + dedicated render thread (EGL / OpenGL ES 3.2 via glow)
 
 pub mod brush;
+pub mod brush_preset;
 pub mod document;
 pub mod engine;
+pub mod flood_fill;
 pub mod history;
 pub mod layer;
 pub mod project;
 pub mod project_v2;
+pub mod psd;
 pub mod stabilizer;
 pub mod tile;
 pub mod viewport;
@@ -28,3 +31,6 @@ pub mod jni_bridge;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tests_v03;

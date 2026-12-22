@@ -51,6 +51,65 @@ object GalleryExport {
             }
         }
 
+    /** Exports the currently open canvas as a layered PSD through the engine. */
+    suspend fun exportPsd(context: Context, controller: EngineController): String? =
+        withContext(Dispatchers.IO) {
+            val tmp = File(context.cacheDir, "coni_export_${System.currentTimeMillis()}.psd")
+            try {
+                val ok = ConiPainterJNI.nativeExportPsd(tmp.absolutePath)
+                if (!ok) return@withContext "导出 PSD 失败"
+                publishPsd(context, tmp)
+            } catch (e: Exception) {
+                "导出 PSD 失败：${e.message ?: "未知错误"}"
+            } finally {
+                tmp.delete()
+            }
+        }
+
+    /** Exports a saved gallery project as a layered PSD without opening it. */
+    suspend fun exportProjectPsd(context: Context, projectPath: String): String? =
+        withContext(Dispatchers.IO) {
+            val tmp = File(context.cacheDir, "coni_export_${System.currentTimeMillis()}.psd")
+            try {
+                val ok = ProjectStore.exportPsd(projectPath, tmp.absolutePath)
+                if (!ok) return@withContext "导出 PSD 失败：工程读取异常"
+                publishPsd(context, tmp)
+            } catch (e: Exception) {
+                "导出 PSD 失败：${e.message ?: "未知错误"}"
+            } finally {
+                tmp.delete()
+            }
+        }
+
+    private fun publishPsd(context: Context, tmp: File): String {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "ConiPainter_$stamp.psd")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/vnd.adobe.photoshop")
+            put(
+                MediaStore.MediaColumns.RELATIVE_PATH,
+                Environment.DIRECTORY_DOWNLOADS + File.separator + "ConiPainter"
+            )
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: return "导出 PSD 失败：无法在下载目录创建文件"
+        try {
+            val wrote = resolver.openOutputStream(uri)?.use { out ->
+                tmp.inputStream().use { input -> input.copyTo(out) }
+                true
+            } ?: false
+            if (!wrote) throw IOException("无法写入下载目录")
+            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            return "导出 PSD 失败：${e.message ?: "写入下载目录异常"}"
+        }
+        return "已导出 PSD 到下载目录 Download/ConiPainter"
+    }
+
     private fun publishPng(context: Context, tmp: File): String {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val values = ContentValues().apply {

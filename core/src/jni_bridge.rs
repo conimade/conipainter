@@ -4,7 +4,9 @@
 
 use crate::engine::{self, EngineCmd};
 use jni::objects::{JObject, JString};
-use jni::sys::{jboolean, jbyteArray, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{
+    jboolean, jbyteArray, jfloat, jfloatArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE,
+};
 use jni::JNIEnv;
 
 #[inline]
@@ -319,6 +321,20 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeExpo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeExportPsd(
+    mut env: JNIEnv,
+    _this: JObject,
+    output_path: JString,
+) -> jboolean {
+    let Some(path) = path_from_jstring(&mut env, &output_path) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::ExportPsd { path, reply }).unwrap_or(false),
+    )
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeFlushAutosave(
     _env: JNIEnv,
     _this: JObject,
@@ -588,6 +604,57 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeExpo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeExportProjectPsd(
+    mut env: JNIEnv,
+    _this: JObject,
+    project_path: JString,
+    output_path: JString,
+) -> jboolean {
+    let Some(project) = path_from_jstring(&mut env, &project_path) else {
+        return JNI_FALSE;
+    };
+    let Some(output) = path_from_jstring(&mut env, &output_path) else {
+        return JNI_FALSE;
+    };
+    let result = crate::psd::export_project_psd(
+        std::path::Path::new(&project),
+        std::path::Path::new(&output),
+    );
+    if let Err(err) = &result {
+        log::error!("export project psd failed: {}", err);
+    }
+    jbool(result.is_ok())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeImportPsdToProject(
+    mut env: JNIEnv,
+    _this: JObject,
+    psd_path: JString,
+    project_path: JString,
+    name: JString,
+) -> jboolean {
+    let Some(psd) = path_from_jstring(&mut env, &psd_path) else {
+        return JNI_FALSE;
+    };
+    let Some(project) = path_from_jstring(&mut env, &project_path) else {
+        return JNI_FALSE;
+    };
+    let Some(name) = path_from_jstring(&mut env, &name) else {
+        return JNI_FALSE;
+    };
+    let result = crate::psd::import_psd_to_project(
+        std::path::Path::new(&psd),
+        std::path::Path::new(&project),
+        &name,
+    );
+    if let Err(err) = &result {
+        log::error!("import psd failed: {}", err);
+    }
+    jbool(result.is_ok())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeMigrateLegacyAutosave(
     mut env: JNIEnv,
     _this: JObject,
@@ -601,6 +668,85 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeMigr
         .flatten()
         .map(|p| p.to_string_lossy().to_string());
     jstring_or_null(&env, created)
+}
+
+// ---------------------------------------------------------------- v0.3 JNI
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSelectBrushPreset(
+    _env: JNIEnv,
+    _this: JObject,
+    brush_id: jint,
+) {
+    let _ = engine::send_cmd(EngineCmd::SelectBrushPreset {
+        brush_id: brush_id.max(0) as u32,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeGetBrushPresetParams(
+    env: JNIEnv,
+    _this: JObject,
+    brush_id: jint,
+) -> jfloatArray {
+    let params = engine::send_sync(|reply| EngineCmd::GetBrushPresetParams {
+        brush_id: brush_id.max(0) as u32,
+        reply,
+    })
+    .unwrap_or_default();
+    let arr = match env.new_float_array(params.len() as i32) {
+        Ok(a) => a,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    if !params.is_empty() {
+        let _ = env.set_float_array_region(&arr, 0, &params);
+    }
+    arr.into_raw()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeResetBrushPreset(
+    _env: JNIEnv,
+    _this: JObject,
+    brush_id: jint,
+) {
+    let _ = engine::send_cmd(EngineCmd::ResetBrushPreset {
+        brush_id: brush_id.max(0) as u32,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetFillOptions(
+    _env: JNIEnv,
+    _this: JObject,
+    tolerance: jfloat,
+    sample_all_layers: jboolean,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetFillOptions {
+        tolerance,
+        sample_all_layers: sample_all_layers != JNI_FALSE,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeFloodFillAtCanvas(
+    _env: JNIEnv,
+    _this: JObject,
+    canvas_x: jfloat,
+    canvas_y: jfloat,
+    argb_color: jint,
+    tolerance: jfloat,
+    sample_all_layers: jboolean,
+) -> jint {
+    engine::send_sync(|reply| EngineCmd::FloodFillAtCanvas {
+        canvas_x,
+        canvas_y,
+        argb: argb_color as u32,
+        tolerance,
+        sample_all_layers: sample_all_layers != JNI_FALSE,
+        reply,
+    })
+    .unwrap_or(-1)
 }
 
 fn jstring_or_null(env: &JNIEnv, value: Option<String>) -> jstring {

@@ -49,6 +49,7 @@ object ConiPainterJNI {
     @JvmStatic external fun nativeSaveProject(filePath: String): Boolean
     @JvmStatic external fun nativeLoadProject(filePath: String): Boolean
     @JvmStatic external fun nativeExportPng(outputPath: String): Boolean
+    @JvmStatic external fun nativeExportPsd(outputPath: String): Boolean
     @JvmStatic external fun nativeFlushAutosave(): Boolean
     @JvmStatic external fun nativeOnTrimMemory(level: Int)
 
@@ -67,5 +68,21 @@ object ConiPainterJNI {
     @JvmStatic external fun nativeRenameProject(projectPath: String, name: String): Boolean
     @JvmStatic external fun nativeDuplicateProject(srcPath: String, dstPath: String, name: String): Boolean
     @JvmStatic external fun nativeExportProjectPng(projectPath: String, outputPath: String): Boolean
+    @JvmStatic external fun nativeExportProjectPsd(projectPath: String, outputPath: String): Boolean
+    @JvmStatic external fun nativeImportPsdToProject(psdPath: String, projectPath: String, name: String): Boolean
     @JvmStatic external fun nativeMigrateLegacyAutosave(storageDir: String): String?
+
+    // ---------------------------------------------------------- v0.3 brushes & fill
+
+    @JvmStatic external fun nativeSelectBrushPreset(brushId: Int)
+    @JvmStatic external fun nativeGetBrushPresetParams(brushId: Int): FloatArray
+    @JvmStatic external fun nativeResetBrushPreset(brushId: Int)
+    @JvmStatic external fun nativeSetFillOptions(tolerance: Float, sampleAllLayers: Boolean)
+    @JvmStatic external fun nativeFloodFillAtCanvas(
+        canvasX: Float,
+        canvasY: Float,
+        argbColor: Int,
+        tolerance: Float,
+        sampleAllLayers: Boolean
+    ): Int
 }

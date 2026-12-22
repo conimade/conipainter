@@ -20,6 +20,16 @@ data class LayerUi(
 
 data class UiMessage(val seq: Long, val text: String)
 
+data class BrushPresetUi(
+    val id: Int,
+    val name: String,
+    val isEraser: Boolean,
+    val size: Float,
+    val opacity: Float,
+    val defaultSize: Float,
+    val defaultOpacity: Float
+)
+
 data class UiState(
     val canvasWidth: Int = 2048,
     val canvasHeight: Int = 2048,
@@ -31,6 +41,10 @@ data class UiState(
     val eraserOpacity: Float = 1f,
     val activeSize: Float = 24f,
     val activeOpacity: Float = 1f,
+    val brushPreset: Int = 0,
+    val brushPresets: List<BrushPresetUi> = emptyList(),
+    val fillTolerance: Float = 0.2f,
+    val fillSampleAllLayers: Boolean = true,
     val colorArgb: Int = 0xFF1E1E24.toInt(),
     val layers: List<LayerUi> = emptyList(),
     val activeLayerId: Int = 2,
@@ -101,6 +115,22 @@ class EngineController {
                 )
             )
         }
+        val presetsJson = o.optJSONArray("brushPresets") ?: JSONArray()
+        val presets = ArrayList<BrushPresetUi>(presetsJson.length())
+        for (i in 0 until presetsJson.length()) {
+            val p = presetsJson.optJSONObject(i) ?: continue
+            presets.add(
+                BrushPresetUi(
+                    id = p.optInt("id"),
+                    name = p.optString("name"),
+                    isEraser = p.optBoolean("isEraser", false),
+                    size = p.optDouble("size", 16.0).toFloat(),
+                    opacity = p.optDouble("opacity", 1.0).toFloat(),
+                    defaultSize = p.optDouble("defaultSize", 16.0).toFloat(),
+                    defaultOpacity = p.optDouble("defaultOpacity", 1.0).toFloat()
+                )
+            )
+        }
         val messagesJson = o.optJSONArray("messages") ?: JSONArray()
         val messages = ArrayList<UiMessage>(messagesJson.length())
         for (i in 0 until messagesJson.length()) {
@@ -118,6 +148,10 @@ class EngineController {
             eraserOpacity = o.optDouble("eraserOpacity", 1.0).toFloat(),
             activeSize = o.optDouble("activeSize", 24.0).toFloat(),
             activeOpacity = o.optDouble("activeOpacity", 1.0).toFloat(),
+            brushPreset = o.optInt("brushPreset", 0),
+            brushPresets = presets,
+            fillTolerance = o.optDouble("fillTolerance", 0.2).toFloat(),
+            fillSampleAllLayers = o.optBoolean("fillSampleAllLayers", true),
             colorArgb = o.optLong("colorArgb").toInt(),
             layers = layers,
             activeLayerId = o.optInt("activeLayerId", 2),
@@ -177,6 +211,76 @@ class EngineController {
     fun setColor(argb: Int) {
         ConiPainterJNI.nativeSetBrushParams(state.activeSize, state.activeOpacity, argb or 0xFF000000.toInt())
         refresh()
+    }
+
+    // ------------------------------------------------------------ v0.3 brush library
+
+    fun selectBrushPreset(brushId: Int) {
+        ConiPainterJNI.nativeSelectBrushPreset(brushId)
+        refresh()
+    }
+
+    fun getBrushPresetParams(brushId: Int): FloatArray {
+        val arr = try {
+            ConiPainterJNI.nativeGetBrushPresetParams(brushId)
+        } catch (_: Throwable) {
+            null
+        }
+        return if (arr != null && arr.size >= 2) arr else floatArrayOf(16f, 1f)
+    }
+
+    fun resetBrushPreset(brushId: Int) {
+        try {
+            ConiPainterJNI.nativeResetBrushPreset(brushId)
+        } catch (_: Throwable) {
+            // Older native library fallback: restore defaults via params call.
+            val preset = state.brushPresets.firstOrNull { it.id == brushId }
+            if (preset != null) {
+                val previous = state.brushPreset
+                val prevTool = state.tool
+                ConiPainterJNI.nativeSelectBrushPreset(brushId)
+                ConiPainterJNI.nativeSetBrushParams(preset.defaultSize, preset.defaultOpacity, state.colorArgb)
+                ConiPainterJNI.nativeSelectBrushPreset(previous)
+                ConiPainterJNI.nativeSetToolType(prevTool)
+            }
+        }
+        refresh()
+    }
+
+    // ------------------------------------------------------------ v0.3 flood fill
+
+    fun setFillOptionsLive(tolerance: Float, sampleAllLayers: Boolean) {
+        try {
+            ConiPainterJNI.nativeSetFillOptions(tolerance.coerceIn(0f, 1f), sampleAllLayers)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun setFillOptions(tolerance: Float, sampleAllLayers: Boolean) {
+        setFillOptionsLive(tolerance, sampleAllLayers)
+        refresh()
+    }
+
+    fun floodFillAtCanvas(
+        canvasX: Float,
+        canvasY: Float,
+        argbColor: Int,
+        tolerance: Float,
+        sampleAllLayers: Boolean
+    ): Int {
+        val result = try {
+            ConiPainterJNI.nativeFloodFillAtCanvas(
+                canvasX,
+                canvasY,
+                argbColor or 0xFF000000.toInt(),
+                tolerance.coerceIn(0f, 1f),
+                sampleAllLayers
+            )
+        } catch (_: Throwable) {
+            -1
+        }
+        refresh()
+        return result
     }
 
     // ------------------------------------------------------------ stabilizer

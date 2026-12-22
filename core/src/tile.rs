@@ -64,6 +64,25 @@ impl Default for TileData {
     }
 }
 
+/// Fast uniform-colour detection for a 256x256 premultiplied RGBA tile.
+/// Returns Some(colour) when every pixel is identical (8-byte chunk scan).
+#[inline]
+pub fn tile_uniform_color(pixels: &[u8]) -> Option<[u8; 4]> {
+    if pixels.len() < 8 {
+        return None;
+    }
+    let c = [pixels[0], pixels[1], pixels[2], pixels[3]];
+    let pair = [c[0], c[1], c[2], c[3], c[0], c[1], c[2], c[3]];
+    let pat = u64::from_ne_bytes(pair);
+    for chunk in pixels.chunks_exact(8) {
+        let bytes: [u8; 8] = chunk.try_into().unwrap();
+        if u64::from_ne_bytes(bytes) != pat {
+            return None;
+        }
+    }
+    Some(c)
+}
+
 impl TileData {
     pub fn new_transparent() -> Self {
         Self {

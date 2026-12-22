@@ -1,5 +1,11 @@
 use crate::brush::{Dab, StrokeInterpolator, StrokePoint, Tool};
-use crate::history::{History, HistoryOp, UndoStep, MAX_UNDO_STEPS, TRIM_UNDO_STEPS};
+use crate::brush_preset::{BrushId, BrushPreset};
+use crate::flood_fill::{
+    apply_antialiased_fill, canvas_pixel_seed, ScanlineFloodFill, TileGridCache,
+};
+use crate::history::{
+    FloodUndoStep, History, HistoryOp, TileSnapshot, UndoStep, MAX_UNDO_STEPS, TRIM_UNDO_STEPS,
+};
 use crate::layer::{argb_to_rgba, Layer};
 use crate::tile::{TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
 use std::collections::{HashMap, HashSet};
@@ -15,6 +21,14 @@ pub const PAPER_CREAM: u32 = 0xFFF5_EBD3;
 pub const PAPER_GRAY: u32 = 0xFFD8_DCE2;
 pub const PAPER_BLACK: u32 = 0xFF16_171A;
 
+#[derive(Debug, Clone)]
+pub struct FloodFillResult {
+    pub elapsed_ms: u32,
+    pub touched_tiles: Vec<TileCoord>,
+    pub layer_id: u32,
+    pub filled_pixels: usize,
+}
+
 /// State of the stroke currently being drawn. Pixel writes go straight into
 /// COW tiles; the original Arc of each touched tile is kept for undo/redo or
 /// for rollback on ACTION_CANCEL.
@@ -27,6 +41,7 @@ pub const PAPER_BLACK: u32 = 0xFF16_171A;
 pub struct ActiveStroke {
     pub layer_id: u32,
     pub tool: Tool,
+    pub preset: BrushPreset,
     pub opacity: f32,
     pub color_argb: u32,
     pub interp: StrokeInterpolator,
@@ -288,12 +303,32 @@ impl Document {
         color_argb: u32,
         p: StrokePoint,
     ) -> Result<Vec<TileCoord>, String> {
+        let preset = tool.default_preset();
+        self.begin_stroke_with_preset(preset, base_size, opacity, color_argb, p)
+    }
+
+    /// v0.3 preset-driven stroke start. Eraser presets automatically switch
+    /// to DstOut blending regardless of the Tool value.
+    pub fn begin_stroke_with_preset(
+        &mut self,
+        preset: BrushPreset,
+        base_size: f32,
+        opacity: f32,
+        color_argb: u32,
+        p: StrokePoint,
+    ) -> Result<Vec<TileCoord>, String> {
         let index = self.active_paint_index()?;
         let layer_id = self.layers[index].id;
-        let (interp, first) = StrokeInterpolator::new(p, base_size);
+        let tool = if preset.is_eraser {
+            Tool::Eraser
+        } else {
+            Tool::Brush
+        };
+        let (interp, first) = StrokeInterpolator::new_with_preset(p, base_size, preset);
         let mut stroke = ActiveStroke {
             layer_id,
             tool,
+            preset,
             opacity: opacity.clamp(0.0, 1.0),
             color_argb,
             interp,
@@ -406,12 +441,40 @@ impl Document {
         }
     }
 
+    fn swap_flood_tiles(&mut self, step: FloodUndoStep) -> FloodUndoStep {
+        let layer_id = step.layer_id;
+        let mut reverse = Vec::with_capacity(step.modified_tiles.len());
+        if let Some(index) = self.layer_index(layer_id) {
+            let layer = &mut self.layers[index];
+            for (coord, snapshot) in step.modified_tiles {
+                let current = layer.tiles.get(&coord).cloned();
+                let reverse_snapshot = TileSnapshot::from_optional(current);
+                match snapshot.into_arc() {
+                    Some(arc) => {
+                        layer.tiles.insert(coord, arc);
+                    }
+                    None => {
+                        layer.tiles.remove(&coord);
+                    }
+                }
+                reverse.push((coord, reverse_snapshot));
+            }
+        }
+        FloodUndoStep {
+            layer_id,
+            modified_tiles: reverse,
+        }
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(op) = self.history.pop_undo() else {
             return false;
         };
         let redo_op = match op {
             HistoryOp::Tiles(step) => HistoryOp::Tiles(self.swap_tiles(step)),
+            HistoryOp::FloodFill(step) => {
+                HistoryOp::FloodFill(self.swap_flood_tiles(step))
+            }
             HistoryOp::LayerAdded { layer, index } => {
                 if let Some(pos) = self.layer_index(layer.id) {
                     self.layers.remove(pos);
@@ -462,6 +525,9 @@ impl Document {
         };
         let undo_op = match op {
             HistoryOp::Tiles(step) => HistoryOp::Tiles(self.swap_tiles(step)),
+            HistoryOp::FloodFill(step) => {
+                HistoryOp::FloodFill(self.swap_flood_tiles(step))
+            }
             HistoryOp::LayerAdded { layer, index } => {
                 if self.layer_index(layer.id).is_none() {
                     let insert_at = index.min(self.layers.len());
@@ -604,6 +670,75 @@ impl Document {
         Some(0xFF00_0000 | (r << 16) | (g << 8) | b)
     }
 
+    // ----------------------------------------------------------------- flood fill
+
+    /// v0.3 scanline flood fill on the active layer. Returns Err with the
+    /// user-facing toast message when the active layer is locked or hidden.
+    pub fn flood_fill(
+        &mut self,
+        canvas_x: f32,
+        canvas_y: f32,
+        color_argb: u32,
+        tolerance: f32,
+        sample_all_layers: bool,
+    ) -> Result<FloodFillResult, String> {
+        let started = std::time::Instant::now();
+        let Some(index) = self.layer_index(self.active_layer_id) else {
+            return Err("当前图层已锁定或隐藏".to_string());
+        };
+        {
+            let layer = &self.layers[index];
+            if layer.is_background || layer.is_locked || !layer.is_visible {
+                return Err("当前图层已锁定或隐藏".to_string());
+            }
+        }
+        let layer_id = self.layers[index].id;
+        let Some((sx, sy)) = canvas_pixel_seed(canvas_x, canvas_y, self.width, self.height) else {
+            return Ok(FloodFillResult {
+                elapsed_ms: 0,
+                touched_tiles: Vec::new(),
+                layer_id,
+                filled_pixels: 0,
+            });
+        };
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let tiles_x = self.tile_cols() as usize;
+        let tiles_y = self.tile_rows() as usize;
+        let ref_grid = if sample_all_layers {
+            TileGridCache::composite_visible_layers(&self.layers, self.width, self.height, tiles_x, tiles_y)
+        } else {
+            TileGridCache::from_layer(&self.layers[index], tiles_x, tiles_y)
+        };
+        let mut fill = ScanlineFloodFill::new(w, h, tiles_x, tiles_y, ref_grid);
+        if !fill.fill(sx, sy, tolerance) {
+            return Ok(FloodFillResult {
+                elapsed_ms: started.elapsed().as_millis() as u32,
+                touched_tiles: Vec::new(),
+                layer_id,
+                filled_pixels: 0,
+            });
+        }
+        let applied = apply_antialiased_fill(&mut self.layers[index], &fill, color_argb);
+        let (touched_tiles, filled_pixels) = match applied {
+            Some(applied) => {
+                self.history.push(HistoryOp::FloodFill(FloodUndoStep {
+                    layer_id: applied.layer_id,
+                    modified_tiles: applied.modified,
+                }));
+                (applied.touched, applied.filled_pixels)
+            }
+            None => (Vec::new(), 0),
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u32;
+        Ok(FloodFillResult {
+            elapsed_ms,
+            touched_tiles,
+            layer_id,
+            filled_pixels,
+        })
+    }
+
     // ----------------------------------------------------------------- export
 
     /// Composites all visible layers bottom -> top into a straight-alpha
@@ -710,9 +845,17 @@ fn blend_premul(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32) {
     dst[3] = (sa * 255.0 + dst[3] as f32 * inv + 0.5).min(255.0) as u8;
 }
 
-/// Rasterizes one round dab into the sparse tile grid. Writes premultiplied
-/// RGBA: hard round brush uses source-over, eraser uses DstOut. Returns the
-/// tile coordinates whose pixels were modified.
+#[inline]
+fn grain_noise(px: i32, py: i32) -> f32 {
+    let mut h = (px as u32).wrapping_mul(374_761_393) ^ (py as u32).wrapping_mul(668_265_263);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^= h >> 16;
+    (h & 0xFFFF) as f32 / 65535.0
+}
+
+/// Parameterized v0.3 dab rasterizer: hardness falloff, flow accumulation,
+/// wet edge, procedural grain, pressure-driven radius, elliptical rotated tip
+/// and DstOut eraser blending. Returns touched tile coordinates.
 fn stamp_dab(
     layers: &mut [Layer],
     canvas_w: i32,
@@ -725,9 +868,16 @@ fn stamp_dab(
     };
     let layer = &mut layers[layer_index];
 
+    let preset = stroke.preset;
+    let is_eraser = stroke.tool == Tool::Eraser || preset.is_eraser;
     let radius = dab.radius.max(0.05);
+    let aspect = preset.aspect_ratio.clamp(0.05, 1.0);
+    let angle = preset.angle_deg.to_radians();
+    let sin_a = angle.sin();
+    let cos_a = angle.cos();
     let aa = 0.75_f32; // 1.5px antialiased edge ramp
     let outer = radius + aa;
+    let outer2 = outer * outer;
 
     let min_x = ((dab.x - outer).floor() as i32).max(0);
     let max_x = ((dab.x + outer).ceil() as i32).min(canvas_w);
@@ -741,19 +891,24 @@ fn stamp_dab(
     if opacity <= 0.0 {
         return Vec::new();
     }
-    let is_eraser = stroke.tool == Tool::Eraser;
-    let [cr, cg, cb, _] = argb_to_rgba(stroke.color_argb);
-    let cr = cr as f32;
-    let cg = cg as f32;
-    let cb = cb as f32;
+    let [cr8, cg8, cb8, _] = argb_to_rgba(stroke.color_argb);
+    let cr = cr8 as f32;
+    let cg = cg8 as f32;
+    let cb = cb8 as f32;
+
+    let soft_gaussian = preset.id == BrushId::SoftAirbrush;
+    let gaussian_edge = (-3.5_f32).exp();
+    let hard_inner = (radius * preset.hardness).min(radius - aa).max(0.0);
+    let edge_norm = (radius + aa - hard_inner).max(1e-4);
+    let wet_edge = preset.wet_edge_strength.clamp(0.0, 1.0);
+    let grain = preset.grain_amount.clamp(0.0, 1.0);
+    let flow = preset.flow.clamp(0.05, 1.0);
+    let accumulates = preset.accumulates_flow();
 
     let tx0 = min_x.div_euclid(TILE_SIZE_I32);
     let tx1 = (max_x - 1).div_euclid(TILE_SIZE_I32);
     let ty0 = min_y.div_euclid(TILE_SIZE_I32);
     let ty1 = (max_y - 1).div_euclid(TILE_SIZE_I32);
-
-    let inner2 = (radius - aa).max(0.0).powi(2);
-    let outer2 = outer * outer;
     let mut touched = Vec::new();
 
     for ty in ty0..=ty1 {
@@ -765,7 +920,8 @@ fn stamp_dab(
             let py0 = min_y.max(oy);
             let py1 = max_y.min(oy + TILE_SIZE_I32);
 
-            // Cheap circle-vs-tile reject before allocating or cloning a tile.
+            // Circle-vs-tile reject before allocating or cloning a tile. The
+            // elliptical tip always fits inside this bounding circle.
             let nx = dab.x.clamp(px0 as f32, px1 as f32);
             let ny = dab.y.clamp(py0 as f32, py1 as f32);
             let ddx = dab.x - nx;
@@ -780,9 +936,7 @@ fn stamp_dab(
                 stroke.before.insert(coord, previous);
                 stroke.touched_order.push(coord);
             }
-            // Keep a cheap handle on the pre-stroke pixels of this tile.
-            let base_tile: Option<Arc<TileData>> =
-                stroke.before.get(&coord).and_then(|o| o.clone());
+            let base_tile: Option<Arc<TileData>> = stroke.before.get(&coord).and_then(|o| o.clone());
             let tile = layer.get_tile_mut(coord);
             let mask_tile = stroke
                 .mask
@@ -801,24 +955,63 @@ fn stamp_dab(
                     if d2 >= outer2 {
                         continue;
                     }
-                    let coverage = if d2 <= inner2 {
+                    let dist = if aspect < 0.9999 || angle != 0.0 {
+                        let u = dx * cos_a + dy * sin_a;
+                        let v = (-dx * sin_a + dy * cos_a) / aspect;
+                        (u * u + v * v).sqrt()
+                    } else {
+                        d2.sqrt()
+                    };
+                    let r = dist / radius;
+                    let mut coverage = if soft_gaussian {
+                        let g = (-3.5 * r * r).exp();
+                        ((g - gaussian_edge) / (1.0 - gaussian_edge)).clamp(0.0, 1.0)
+                    } else if dist <= hard_inner {
                         1.0
                     } else {
-                        (radius + aa - d2.sqrt()).clamp(0.0, 1.0)
+                        ((radius + aa - dist) / edge_norm).clamp(0.0, 1.0)
                     };
                     if coverage <= 0.0 {
+                        continue;
+                    }
+                    if wet_edge > 0.0 && r > 0.8 && r < 1.0 {
+                        let t = (r - 0.8) / 0.2;
+                        let bump = (std::f32::consts::PI * t).sin();
+                        coverage = (coverage * (1.0 + wet_edge * bump * 0.85)).min(1.0);
+                    }
+                    if grain > 0.0 {
+                        let n = grain_noise(px, py);
+                        let gate = grain * 0.45;
+                        let gated = ((n - gate) / (1.0 - gate)).clamp(0.0, 1.0);
+                        coverage *= 0.25 + 0.75 * gated;
+                    }
+                    if coverage <= 0.001 {
                         continue;
                     }
                     let lx = (px - ox) as usize;
                     let ly = (py - oy) as usize;
                     let off = TileData::pixel_offset(lx, ly);
-                    let cov8 = (coverage * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                    let m = &mut mask_tile[ly * TILE_SIZE + lx];
-                    if cov8 <= *m {
-                        continue;
+                    let mi = ly * TILE_SIZE + lx;
+                    let m = &mut mask_tile[mi];
+                    if accumulates {
+                        let delta = (coverage * flow * 255.0 + 0.5) as u32;
+                        if delta == 0 {
+                            continue;
+                        }
+                        let old = *m as u32;
+                        let next = old + ((255 - old) * delta) / 255;
+                        if next <= old {
+                            continue;
+                        }
+                        *m = next.min(255) as u8;
+                    } else {
+                        let cov8 = (coverage * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        if cov8 <= *m {
+                            continue;
+                        }
+                        *m = cov8;
                     }
-                    *m = cov8;
-                    let a = opacity * (cov8 as f32 / 255.0);
+                    let a = opacity * (*m as f32 / 255.0);
                     let base = match &base_tile {
                         Some(arc) => [
                             arc.pixels[off],
@@ -830,7 +1023,6 @@ fn stamp_dab(
                     };
                     let p = &mut tile.pixels[off..off + 4];
                     let inv = 1.0 - a;
-
                     if is_eraser {
                         p[0] = (base[0] as f32 * inv + 0.5) as u8;
                         p[1] = (base[1] as f32 * inv + 0.5) as u8;

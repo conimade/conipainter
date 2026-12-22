@@ -1,6 +1,7 @@
 package com.conipainter.app.ui
 
 import android.content.Context
+import android.os.SystemClock
 import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -52,6 +53,25 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
     var rotationOverlayDeg by mutableStateOf<Float?>(null)
     var gestureToast by mutableStateOf<String?>(null)
 
+    // --- v0.3 brush library drawer ---
+    var brushPanelOpen by mutableStateOf(false)
+
+    // --- v0.3 ColorDrop drag-to-fill + 0.4s tolerance bar ---
+    var colorDropActive by mutableStateOf(false)
+    var colorDropX by mutableFloatStateOf(0f)
+    var colorDropY by mutableFloatStateOf(0f)
+    var colorDropToleranceMode by mutableStateOf(false)
+    var colorDropTolerance by mutableFloatStateOf(0.2f)
+    private var colorDropArgb by mutableIntStateOf(0xFF1E1E24.toInt())
+    val colorDropColor: Int get() = colorDropArgb
+    private var colorDropStartX = 0f
+    private var colorDropInitialTol = 0.2f
+    private var colorDropCanvasX = 0f
+    private var colorDropCanvasY = 0f
+    private var colorDropPreviewActive = false
+    private var colorDropPreviewTol = -1f
+    private var colorDropLastPreviewMs = 0L
+
     val sizeDisplay: Float
         get() = if (activeSlider == ActiveSlider.Size) liveSize else controller.state.activeSize
     val opacityDisplay: Float
@@ -74,7 +94,7 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
 
     fun dragOpacity(v: Float) {
         if (activeSlider != ActiveSlider.Opacity) return
-        liveOpacity = v.coerceIn(0f, 1f)
+        liveOpacity = v.coerceIn(0.01f, 1f)
         controller.setBrushParamsLive(liveSize, liveOpacity)
     }
 
@@ -136,7 +156,116 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         hideLoupe()
     }
 
+    // --- ColorDrop drag-to-fill helpers (called from ColorBall gesture) ---
+
+    fun beginColorDrop(x: Float, y: Float, argb: Int) {
+        colorDropActive = true
+        colorDropToleranceMode = false
+        colorDropX = x
+        colorDropY = y
+        colorDropArgb = argb or 0xFF000000.toInt()
+        colorDropPreviewActive = false
+        colorDropPreviewTol = -1f
+        colorDropTolerance = controller.state.fillTolerance.coerceIn(0f, 1f)
+    }
+
+    fun moveColorDrop(x: Float, y: Float) {
+        colorDropX = x
+        colorDropY = y
+    }
+
+    fun isOverCanvas(xPx: Float, yPx: Float, widthPx: Float, heightPx: Float, density: Float): Boolean {
+        val left = (if (compact) 42f else 64f) * density
+        val right = if (!compact && layerPanelOpen) 240f * density else 0f
+        val top = (48f + 34f) * density
+        val bottom = (if (compact) 56f + 34f else 16f) * density
+        return xPx >= left && xPx <= widthPx - right && yPx >= top && yPx <= heightPx - bottom
+    }
+
+    fun activateColorDropTolerance(startX: Float, canvasX: Float, canvasY: Float) {
+        if (!colorDropActive) return
+        colorDropToleranceMode = true
+        colorDropStartX = startX
+        colorDropInitialTol = controller.state.fillTolerance.coerceIn(0f, 1f)
+        colorDropTolerance = colorDropInitialTol
+        colorDropCanvasX = canvasX
+        colorDropCanvasY = canvasY
+        colorDropPreviewActive = false
+        colorDropPreviewTol = -1f
+        colorDropLastPreviewMs = 0L
+    }
+
+    fun updateColorDropTolerance(screenX: Float, screenWidthPx: Float) {
+        if (!colorDropToleranceMode) return
+        val span = (screenWidthPx * 0.72f).coerceAtLeast(120f)
+        val tol = (colorDropInitialTol + (screenX - colorDropStartX) / span).coerceIn(0f, 1f)
+        colorDropTolerance = tol
+        val now = SystemClock.uptimeMillis()
+        if (now - colorDropLastPreviewMs < 80L) return
+        if (kotlin.math.abs(tol - colorDropPreviewTol) < 0.004f) return
+        applyColorDropPreview(tol)
+    }
+
+    private fun applyColorDropPreview(tol: Float) {
+        colorDropLastPreviewMs = SystemClock.uptimeMillis()
+        if (colorDropPreviewActive) {
+            controller.undo()
+        }
+        val before = controller.state.undoDepth
+        val sampleAll = controller.state.fillSampleAllLayers
+        val result = controller.floodFillAtCanvas(
+            colorDropCanvasX, colorDropCanvasY, colorDropArgb, tol, sampleAll
+        )
+        colorDropPreviewActive = result >= 0 && controller.state.undoDepth > before
+        colorDropPreviewTol = tol
+    }
+
+    /** Called on finger release in tolerance-adjust mode. Leaves one fill on the undo stack. */
+    fun confirmColorDropTolerance() {
+        if (!colorDropToleranceMode) return
+        if (!colorDropPreviewActive || kotlin.math.abs(colorDropPreviewTol - colorDropTolerance) >= 0.004f) {
+            applyColorDropPreview(colorDropTolerance)
+        }
+        resetColorDrop()
+    }
+
+    /** Immediate ColorDrop drop at the given canvas position. */
+    fun dropColorFill(canvasX: Float, canvasY: Float) {
+        val st = controller.state
+        val tol = if (colorDropToleranceMode) colorDropTolerance else st.fillTolerance
+        controller.floodFillAtCanvas(
+            canvasX, canvasY, colorDropArgb, tol, st.fillSampleAllLayers
+        )
+        resetColorDrop()
+    }
+
+    fun cancelColorDrop() {
+        if (colorDropToleranceMode && colorDropPreviewActive) {
+            controller.undo()
+        }
+        resetColorDrop()
+    }
+
+    private fun resetColorDrop() {
+        colorDropActive = false
+        colorDropToleranceMode = false
+        colorDropPreviewActive = false
+        colorDropPreviewTol = -1f
+    }
+
     fun startExport(context: Context, scope: CoroutineScope) {
+        startExportInternal(context, scope) { GalleryExport.exportPng(context, controller) }
+    }
+
+    fun startExportPsd(context: Context, scope: CoroutineScope) {
+        startExportInternal(context, scope) { GalleryExport.exportPsd(context, controller) }
+    }
+
+    private fun startExportInternal(
+        context: Context,
+        scope: CoroutineScope,
+        export: suspend () -> String?
+    ) {
         if (exporting) return
         val free = context.filesDir.usableSpace
         if (free > 0L && free < GalleryExport.MIN_FREE_BYTES) {
@@ -145,7 +274,7 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         }
         exporting = true
         scope.launch {
-            val msg = GalleryExport.exportPng(context, controller)
+            val msg = export()
             exporting = false
             if (msg != null) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             controller.refresh()
@@ -160,6 +289,69 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
  * has processed its Main pass, so nested sliders and buttons keep working
  * normally while stray touches never reach the canvas view underneath.
  */
+/** Mirrors the Rust viewport inverse transform (screen px -> canvas px). */
+/** Non-linear size slider mappings (mirror of Rust brush_preset helpers). */
+fun sizeSliderTToSize(t: Float): Float {
+    val tc = if (t.isFinite()) t.coerceIn(0f, 1f) else 0f
+    return if (tc <= 0.5f) 1f + (tc / 0.5f) * 29f else 30f + ((tc - 0.5f) / 0.5f) * 170f
+}
+
+fun sizeToSliderT(size: Float): Float {
+    val s = if (size.isFinite()) size.coerceIn(1f, 200f) else 1f
+    return if (s <= 30f) ((s - 1f) / 29f) * 0.5f else 0.5f + ((s - 30f) / 170f) * 0.5f
+}
+
+/**
+ * Converts a root/screen pixel coordinate to a canvas coordinate, returning
+ * null when the point falls outside the canvas bounds (used by ColorDrop).
+ */
+fun screenToCanvasIfInside(
+    controller: EngineController,
+    sx: Float,
+    sy: Float
+): Pair<Float, Float>? {
+    val st = controller.state
+    val vw = if (st.viewW > 0f) st.viewW else return null
+    val vh = if (st.viewH > 0f) st.viewH else return null
+    val p = screenToCanvasPoint(
+        st.zoom, st.rotationDeg, st.panX, st.panY, vw, vh,
+        st.canvasWidth, st.canvasHeight, sx, sy
+    )
+    if (p.first < 0f || p.second < 0f || p.first >= st.canvasWidth || p.second >= st.canvasHeight) {
+        return null
+    }
+    return p
+}
+
+fun screenToCanvasPoint(
+    zoom: Float,
+    rotationDeg: Float,
+    panX: Float,
+    panY: Float,
+    viewW: Float,
+    viewH: Float,
+    canvasW: Int,
+    canvasH: Int,
+    sx: Float,
+    sy: Float
+): Pair<Float, Float> {
+    val vw = if (viewW > 0f) viewW else canvasW.toFloat()
+    val vh = if (viewH > 0f) viewH else canvasH.toFloat()
+    val cw = canvasW.coerceAtLeast(1).toFloat()
+    val ch = canvasH.coerceAtLeast(1).toFloat()
+    val fit = kotlin.math.min(vw, vh) * 0.84f / kotlin.math.max(cw, ch)
+    val eff = fit * zoom
+    if (eff <= 1e-6f) return Pair(cw * 0.5f, ch * 0.5f)
+    val rot = Math.toRadians(rotationDeg.toDouble()).toFloat()
+    val ox = sx - vw * 0.5f - panX
+    val oy = sy - vh * 0.5f - panY
+    val c = kotlin.math.cos(-rot.toDouble()).toFloat()
+    val s = kotlin.math.sin(-rot.toDouble()).toFloat()
+    val rx = ox * c - oy * s
+    val ry = ox * s + oy * c
+    return Pair(rx / eff + cw * 0.5f, ry / eff + ch * 0.5f)
+}
+
 fun Modifier.blockCanvasTouches(): Modifier = pointerInput(Unit) {
     awaitPointerEventScope {
         while (true) {

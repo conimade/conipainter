@@ -33,16 +33,23 @@ import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Colorize
 import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FormatColorFill
 import androidx.compose.material.icons.rounded.FormatColorReset
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Redo
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Undo
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,6 +83,7 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
     val scope = rememberCoroutineScope()
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val contentTop = topInset + 48.dp
+    var exportMenuOpen by remember { mutableStateOf(false) }
 
     // ------------------------------------------------ left tool rail (64dp)
     Column(
@@ -90,17 +98,28 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        ToolRailButton(Icons.Rounded.Brush, "画笔", state.tool == 0 && !ui.eyedropperMode) {
+        ToolRailButton(Icons.Rounded.Brush, "笔刷库", state.tool == 0 && !ui.eyedropperMode) {
             ui.eyedropperMode = false
             controller.setTool(0)
+            ui.brushPanelOpen = !ui.brushPanelOpen
         }
         Spacer(Modifier.height(4.dp))
         ToolRailButton(Icons.Rounded.FormatColorReset, "橡皮", state.tool == 1 && !ui.eyedropperMode) {
             ui.eyedropperMode = false
+            ui.brushPanelOpen = false
             controller.setTool(1)
         }
         Spacer(Modifier.height(4.dp))
-        ToolRailButton(Icons.Rounded.Colorize, "吸管", ui.eyedropperMode) { ui.toggleEyedropper() }
+        ToolRailButton(Icons.Rounded.FormatColorFill, "油漆桶", state.tool == 3 && !ui.eyedropperMode) {
+            ui.eyedropperMode = false
+            ui.brushPanelOpen = false
+            controller.setTool(3)
+        }
+        Spacer(Modifier.height(4.dp))
+        ToolRailButton(Icons.Rounded.Colorize, "吸管", ui.eyedropperMode) {
+            ui.brushPanelOpen = false
+            ui.toggleEyedropper()
+        }
         Spacer(Modifier.height(6.dp))
         Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
         Spacer(Modifier.height(6.dp))
@@ -117,7 +136,8 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
             onDragStart = { ui.beginSlider(ActiveSlider.Size) },
             onValueChange = { ui.dragSize(it) },
             onDragEnd = { ui.endSlider() },
-            modifier = Modifier.fillMaxWidth().weight(1f)
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            nonlinearSize = true
         )
         Spacer(Modifier.height(4.dp))
         Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
@@ -126,7 +146,7 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
             label = "透明",
             valueText = "${(opacityShown * 100f).roundToInt()}%",
             value = opacityShown,
-            range = 0f..1f,
+            range = 0.01f..1f,
             active = ui.activeSlider == ActiveSlider.Opacity,
             accent = CpColors.Amber,
             onDragStart = { ui.beginSlider(ActiveSlider.Opacity) },
@@ -152,7 +172,56 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
         Spacer(Modifier.height(6.dp))
         Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
         Spacer(Modifier.height(8.dp))
-        ColorBall(colorArgb = state.colorArgb, onClick = onColorBallClick)
+        ColorBall(
+            colorArgb = state.colorArgb,
+            onClick = onColorBallClick,
+            ui = ui,
+            controller = controller
+        )
+    }
+
+    // ------------------------------------------------ brush library panel (8 presets)
+    AnimatedVisibility(
+        visible = ui.brushPanelOpen,
+        modifier = Modifier
+            .align(Alignment.CenterStart)
+            .padding(start = 64.dp, top = contentTop)
+            .fillMaxHeight(),
+        enter = expandHorizontally(expandFrom = Alignment.Start) + fadeIn(),
+        exit = shrinkHorizontally(shrinkTowards = Alignment.Start) + fadeOut()
+    ) {
+        Surface(
+            modifier = Modifier.width(360.dp).fillMaxHeight(),
+            color = CpColors.Panel,
+            border = BorderStroke(1.dp, CpColors.Stroke),
+            shadowElevation = 14.dp
+        ) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .blockCanvasTouches()
+                    .navigationBarsPadding()
+            ) {
+                BrushLibraryPanel(
+                    controller = controller,
+                    compact = false,
+                    onClose = { ui.brushPanelOpen = false },
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                )
+            }
+        }
+    }
+
+    // ------------------------------------------------ flood fill property capsule
+    if (state.tool == 3 && !ui.eyedropperMode && !ui.colorDropActive) {
+        FillOptionsCapsule(
+            controller = controller,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
+                .blockCanvasTouches()
+        )
     }
 
     // ------------------------------------------------ right collapsible layer panel (240dp)
@@ -229,12 +298,34 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                 modifier = Modifier.widthIn(max = 220.dp)
             )
             Spacer(Modifier.weight(1f))
-            PillButton(
-                Icons.Rounded.FileDownload,
-                if (ui.exporting) "导出中…" else "导出PNG",
-                { ui.startExport(context, scope) },
-                enabled = !ui.exporting
-            )
+            Box {
+                PillButton(
+                    Icons.Rounded.FileDownload,
+                    if (ui.exporting) "导出中…" else "导出",
+                    { exportMenuOpen = true },
+                    enabled = !ui.exporting
+                )
+                DropdownMenu(
+                    expanded = exportMenuOpen,
+                    onDismissRequest = { exportMenuOpen = false },
+                    containerColor = CpColors.PanelElevated
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("导出 PNG 到相册", color = CpColors.TextPrimary) },
+                        onClick = {
+                            exportMenuOpen = false
+                            ui.startExport(context, scope)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出 PSD 到下载", color = CpColors.TextPrimary) },
+                        onClick = {
+                            exportMenuOpen = false
+                            ui.startExportPsd(context, scope)
+                        }
+                    )
+                }
+            }
             Spacer(Modifier.width(10.dp))
             BarIconButton(Icons.Rounded.Undo, "撤销", { controller.undo() }, enabled = state.canUndo)
             BarIconButton(Icons.Rounded.Redo, "重做", { controller.redo() }, enabled = state.canRedo)

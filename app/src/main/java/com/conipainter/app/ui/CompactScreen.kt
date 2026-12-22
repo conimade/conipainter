@@ -26,14 +26,21 @@ import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Colorize
 import androidx.compose.material.icons.rounded.FileDownload
+import androidx.compose.material.icons.rounded.FormatColorFill
 import androidx.compose.material.icons.rounded.FormatColorReset
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Redo
 import androidx.compose.material.icons.rounded.Undo
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,6 +72,8 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val drawerHeight = maxHeight * 0.45f
+    val brushDrawerHeight = maxHeight * 0.40f
+    var exportMenuOpen by remember { mutableStateOf(false) }
 
     // ------------------------------------------------ top bar (48dp)
     Column(
@@ -110,12 +119,34 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 active = ui.layerPanelOpen
             )
             Spacer(Modifier.width(4.dp))
-            BarIconButton(
-                Icons.Rounded.FileDownload,
-                "导出",
-                { ui.startExport(context, scope) },
-                enabled = !ui.exporting
-            )
+            Box {
+                BarIconButton(
+                    Icons.Rounded.FileDownload,
+                    "导出",
+                    { exportMenuOpen = true },
+                    enabled = !ui.exporting
+                )
+                DropdownMenu(
+                    expanded = exportMenuOpen,
+                    onDismissRequest = { exportMenuOpen = false },
+                    containerColor = CpColors.PanelElevated
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("导出 PNG 到相册", color = CpColors.TextPrimary) },
+                        onClick = {
+                            exportMenuOpen = false
+                            ui.startExport(context, scope)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("导出 PSD 到下载", color = CpColors.TextPrimary) },
+                        onClick = {
+                            exportMenuOpen = false
+                            ui.startExportPsd(context, scope)
+                        }
+                    )
+                }
+            }
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
     }
@@ -146,7 +177,12 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            if (state.tool == 0) "画笔" else "橡皮",
+            when {
+                ui.eyedropperMode || state.tool == 2 -> "吸管"
+                state.tool == 1 -> "橡皮"
+                state.tool == 3 -> "填色"
+                else -> "画笔"
+            },
             color = CpColors.TextMuted,
             fontSize = 9.sp,
             maxLines = 1
@@ -162,7 +198,8 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             onDragStart = { ui.beginSlider(ActiveSlider.Size) },
             onValueChange = { ui.dragSize(it) },
             onDragEnd = { ui.endSlider() },
-            modifier = Modifier.width(32.dp).height(172.dp)
+            modifier = Modifier.width(32.dp).height(172.dp),
+            nonlinearSize = true
         )
         Spacer(Modifier.height(8.dp))
         Box(Modifier.width(20.dp).height(1.dp).background(CpColors.Stroke))
@@ -171,7 +208,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             label = "透明",
             valueText = "${(opacityShown * 100f).roundToInt()}%",
             value = opacityShown,
-            range = 0f..1f,
+            range = 0.01f..1f,
             active = ui.activeSlider == ActiveSlider.Opacity,
             accent = CpColors.Amber,
             onDragStart = { ui.beginSlider(ActiveSlider.Opacity) },
@@ -188,8 +225,22 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
         modifier = Modifier
             .align(Alignment.BottomEnd)
             .navigationBarsPadding()
-            .padding(end = 16.dp, bottom = 64.dp)
+            .padding(end = 16.dp, bottom = 64.dp),
+        ui = ui,
+        controller = controller
     )
+
+    // ------------------------------------------------ flood fill property capsule
+    if (state.tool == 3 && !ui.eyedropperMode && !ui.colorDropActive) {
+        FillOptionsCapsule(
+            controller = controller,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 56.dp)
+                .blockCanvasTouches()
+        )
+    }
 
     // ------------------------------------------------ bottom tool bar (52dp)
     Column(
@@ -210,33 +261,89 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
         ) {
             ToolToggle(
                 Icons.Rounded.Brush,
-                "画笔",
+                "笔刷库",
                 selected = state.tool == 0 && !ui.eyedropperMode,
                 onClick = {
                     ui.eyedropperMode = false
                     controller.setTool(0)
+                    ui.brushPanelOpen = !ui.brushPanelOpen
                 },
                 modifier = Modifier.weight(1f)
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(6.dp))
             ToolToggle(
                 Icons.Rounded.FormatColorReset,
-                "橡皮擦",
+                "橡皮",
                 selected = state.tool == 1 && !ui.eyedropperMode,
                 onClick = {
                     ui.eyedropperMode = false
+                    ui.brushPanelOpen = false
                     controller.setTool(1)
                 },
                 modifier = Modifier.weight(1f)
             )
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(6.dp))
+            ToolToggle(
+                Icons.Rounded.FormatColorFill,
+                "油漆桶",
+                selected = state.tool == 3 && !ui.eyedropperMode,
+                onClick = {
+                    ui.eyedropperMode = false
+                    ui.brushPanelOpen = false
+                    controller.setTool(3)
+                },
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(6.dp))
             ToolToggle(
                 Icons.Rounded.Colorize,
                 "吸管",
                 selected = ui.eyedropperMode,
-                onClick = { ui.toggleEyedropper() },
+                onClick = {
+                    ui.brushPanelOpen = false
+                    ui.toggleEyedropper()
+                },
                 modifier = Modifier.weight(1f)
             )
+        }
+    }
+
+    // ------------------------------------------------ bottom brush library drawer (8 presets)
+    AnimatedVisibility(
+        visible = ui.brushPanelOpen,
+        modifier = Modifier.align(Alignment.BottomCenter),
+        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().height(brushDrawerHeight),
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            color = CpColors.Panel,
+            border = BorderStroke(1.dp, CpColors.Stroke),
+            shadowElevation = 18.dp
+        ) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .blockCanvasTouches()
+                    .navigationBarsPadding()
+            ) {
+                Box(
+                    Modifier
+                        .padding(top = 8.dp)
+                        .align(Alignment.CenterHorizontally)
+                        .width(36.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color(0x55FFFFFF))
+                )
+                BrushLibraryPanel(
+                    controller = controller,
+                    compact = true,
+                    onClose = { ui.brushPanelOpen = false },
+                    modifier = Modifier.weight(1f).fillMaxWidth()
+                )
+            }
         }
     }
 

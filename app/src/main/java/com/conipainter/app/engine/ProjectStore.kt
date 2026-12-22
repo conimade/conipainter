@@ -135,6 +135,15 @@ object ProjectStore {
     fun exportPng(projectPath: String, outputPath: String): Boolean =
         ConiPainterJNI.nativeExportProjectPng(projectPath, outputPath)
 
+    fun exportPsd(projectPath: String, outputPath: String): Boolean =
+        ConiPainterJNI.nativeExportProjectPsd(projectPath, outputPath)
+
+    /** Imports a PSD file into a new .coniproj project and returns its path. */
+    fun importPsd(context: Context, psdPath: String, name: String): String? {
+        val path = newPath(context)
+        return if (ConiPainterJNI.nativeImportPsdToProject(psdPath, path, name)) path else null
+    }
+
     // ------------------------------------------------------------ session
 
     private fun prefs(context: Context) =

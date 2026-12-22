@@ -1,5 +1,5 @@
 use crate::layer::Layer;
-use crate::tile::{TileCoord, TileData};
+use crate::tile::{tile_uniform_color, TileCoord, TileData, TILE_BYTE_SIZE};
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -15,11 +15,88 @@ pub struct UndoStep {
     pub modified_tiles: Vec<(TileCoord, Option<Arc<TileData>>)>,
 }
 
+/// Compact snapshot of one tile for flood-fill history. Uniform tiles (the
+/// common case for full-canvas fills) collapse to 4 bytes instead of 256 KB,
+/// keeping 20 full-canvas fills far below the 65 MB memory budget.
+#[derive(Debug)]
+pub enum TileSnapshot {
+    Missing,
+    Uniform([u8; 4]),
+    Full(Arc<TileData>),
+}
+
+impl TileSnapshot {
+    pub fn from_optional(arc: Option<Arc<TileData>>) -> Self {
+        match arc {
+            None => TileSnapshot::Missing,
+            Some(arc) => match tile_uniform_color(&arc.pixels) {
+                Some(c) => TileSnapshot::Uniform(c),
+                None => TileSnapshot::Full(arc),
+            },
+        }
+    }
+
+    /// Non-consuming conversion used to restore tiles when a fill was a no-op.
+    pub fn to_arc(&self) -> Option<Arc<TileData>> {
+        match self {
+            TileSnapshot::Missing => None,
+            TileSnapshot::Full(arc) => Some(arc.clone()),
+            TileSnapshot::Uniform(c) => {
+                let mut buf = vec![0u8; TILE_BYTE_SIZE].into_boxed_slice();
+                if *c != [0, 0, 0, 0] {
+                    for px in buf.chunks_exact_mut(4) {
+                        px[0] = c[0];
+                        px[1] = c[1];
+                        px[2] = c[2];
+                        px[3] = c[3];
+                    }
+                }
+                Some(Arc::new(TileData {
+                    pixels: buf,
+                    gl_texture_id: 0,
+                    is_dirty_gpu: true,
+                }))
+            }
+        }
+    }
+
+    pub fn into_arc(self) -> Option<Arc<TileData>> {
+        match self {
+            TileSnapshot::Missing => None,
+            TileSnapshot::Full(arc) => Some(arc),
+            TileSnapshot::Uniform(c) => {
+                let mut buf = vec![0u8; TILE_BYTE_SIZE].into_boxed_slice();
+                if c != [0, 0, 0, 0] {
+                    for px in buf.chunks_exact_mut(4) {
+                        px[0] = c[0];
+                        px[1] = c[1];
+                        px[2] = c[2];
+                        px[3] = c[3];
+                    }
+                }
+                Some(Arc::new(TileData {
+                    pixels: buf,
+                    gl_texture_id: 0,
+                    is_dirty_gpu: true,
+                }))
+            }
+        }
+    }
+}
+
+/// Undo step for a flood fill; swaps compact tile snapshots on undo/redo.
+#[derive(Debug)]
+pub struct FloodUndoStep {
+    pub layer_id: u32,
+    pub modified_tiles: Vec<(TileCoord, TileSnapshot)>,
+}
+
 /// Every operation that participates in undo/redo. v0.1 keeps a single shared
 /// 20-step stack for strokes, layer add/delete, opacity and visibility.
 #[derive(Debug)]
 pub enum HistoryOp {
     Tiles(UndoStep),
+    FloodFill(FloodUndoStep),
     LayerAdded { layer: Layer, index: usize },
     LayerDeleted { layer: Layer, index: usize },
     LayerOpacity { layer_id: u32, before: f32, after: f32 },

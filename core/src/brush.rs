@@ -1,15 +1,38 @@
-/// Tool kinds supported by the v0.1 MVP.
+use crate::brush_preset::{BrushId, BrushPreset};
+
+/// Tool kinds supported by the engine. Numeric values match the Android
+/// ConiPainterJNI toolType contract: 0=BRUSH, 1=ERASER, 2=EYEDROPPER,
+/// 3=FLOOD_FILL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum Tool {
     Brush = 0,
     Eraser = 1,
+    Eyedropper = 2,
+    FloodFill = 3,
 }
 
 impl Tool {
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => Tool::Eraser,
+            2 => Tool::Eyedropper,
+            3 => Tool::FloodFill,
             _ => Tool::Brush,
+        }
+    }
+
+    #[inline]
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Default brush preset used by the legacy begin_stroke() entry point.
+    #[inline]
+    pub fn default_preset(self) -> BrushPreset {
+        match self {
+            Tool::Brush | Tool::Eyedropper | Tool::FloodFill => *BrushId::HardRound.preset(),
+            Tool::Eraser => *BrushId::HardEraser.preset(),
         }
     }
 }
@@ -28,10 +51,11 @@ pub struct Dab {
     pub x: f32,
     pub y: f32,
     pub radius: f32,
+    pub pressure: f32,
 }
 
-/// Pressure mapping from the PRD: stylus pressure drives 20% ~ 100% of the
-/// configured brush diameter.
+/// Legacy v0.2 pressure mapping (kept for API/test compatibility). New
+/// strokes always use the selected BrushPreset's own pressure curve.
 #[inline]
 pub fn pressure_factor(pressure: f32) -> f32 {
     0.2 + 0.8 * pressure.clamp(0.0, 1.0)
@@ -57,25 +81,32 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Incremental Catmull-Rom interpolator that emits hard round dabs at 12% of
-/// the current diameter spacing. Residual arc length is carried across
-/// segments so spacing stays even and independent of input event rate.
+/// Incremental Catmull-Rom interpolator that emits dabs at the preset's
+/// spacing ratio of the current diameter. Residual arc length is carried
+/// across segments so spacing stays even and independent of event rate.
 pub struct StrokeInterpolator {
     points: Vec<StrokePoint>,
     base_size: f32,
+    preset: BrushPreset,
     last_x: f32,
     last_y: f32,
     carry: f32,
 }
 
 impl StrokeInterpolator {
-    /// Starts a stroke and returns the interpolator plus the first dab.
+    /// Starts a stroke with the legacy default preset (HardRound / HardEraser).
     pub fn new(p0: StrokePoint, base_size: f32) -> (Self, Dab) {
+        Self::new_with_preset(p0, base_size, *BrushId::HardRound.preset())
+    }
+
+    /// Starts a stroke driven by a v0.3 brush preset.
+    pub fn new_with_preset(p0: StrokePoint, base_size: f32, preset: BrushPreset) -> (Self, Dab) {
         let base_size = base_size.clamp(1.0, 200.0);
-        let diameter = diameter_for(base_size, p0.pressure);
+        let diameter = preset.diameter_for(base_size, p0.pressure);
         let interpolator = Self {
             points: vec![p0],
             base_size,
+            preset,
             last_x: p0.x,
             last_y: p0.y,
             carry: 0.0,
@@ -83,6 +114,7 @@ impl StrokeInterpolator {
         let first = Dab {
             x: p0.x,
             y: p0.y,
+            pressure: p0.pressure.clamp(0.0, 1.0),
             radius: (diameter * 0.5).max(0.05),
         };
         (interpolator, first)
@@ -96,6 +128,10 @@ impl StrokeInterpolator {
         self.points.len()
     }
 
+    pub fn preset(&self) -> BrushPreset {
+        self.preset
+    }
+
     /// Adds a raw input point and returns all dabs that should be stamped for
     /// the Catmull-Rom segment between the previous point and this one.
     pub fn push_point(&mut self, p: StrokePoint, _base_size: f32) -> Vec<Dab> {
@@ -103,7 +139,6 @@ impl StrokeInterpolator {
         let p1 = self.points[n - 1];
         let p0 = if n >= 2 { self.points[n - 2] } else { p1 };
         let p2 = p;
-        // Extrapolate the next control point so the curve continues smoothly.
         let p3 = StrokePoint {
             x: p2.x + (p2.x - p1.x),
             y: p2.y + (p2.y - p1.y),
@@ -113,13 +148,14 @@ impl StrokeInterpolator {
         let chord = ((p2.x - p1.x).powi(2) + (p2.y - p1.y).powi(2)).sqrt();
         let mut dabs = Vec::new();
         if chord < 0.01 && (p2.pressure - p1.pressure).abs() < 0.0005 {
-            // Coalesce duplicate samples (common with high-report-rate pens).
             return dabs;
         }
 
         let base_size = self.base_size;
-        let min_diameter = diameter_for(base_size, p1.pressure.min(p2.pressure)).max(0.4);
-        // Subdivide finely enough that the arc-length estimate is accurate.
+        let preset = self.preset;
+        let min_diameter = preset
+            .diameter_for(base_size, p1.pressure.min(p2.pressure))
+            .max(0.4);
         let max_step = (min_diameter * 0.04).clamp(0.15, 2.0);
         let steps = ((chord / max_step).ceil() as usize).clamp(1, 512);
 
@@ -134,12 +170,13 @@ impl StrokeInterpolator {
             self.last_x = x;
             self.last_y = y;
 
-            let diameter = diameter_for(base_size, pressure);
-            let spacing = (diameter * 0.12).max(0.4);
+            let diameter = preset.diameter_for(base_size, pressure);
+            let spacing = (diameter * preset.spacing_ratio).max(0.35);
             if self.carry >= spacing {
                 dabs.push(Dab {
                     x,
                     y,
+                    pressure: pressure.clamp(0.0, 1.0),
                     radius: (diameter * 0.5).max(0.05),
                 });
                 self.carry %= spacing;
