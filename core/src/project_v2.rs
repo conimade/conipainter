@@ -11,6 +11,7 @@
 //! one-time gallery migration can never lose old work.
 
 use crate::document::{composite_layers_rgba, Document};
+use crate::impasto::{ImpastoGlobalSettings, ImpastoHeightTile, IMPASTO_TILE_PIXELS};
 use crate::layer::{BlendMode, Layer};
 use crate::paper::{PaperConfig, PaperTexture, PAPER_PIXELS};
 use crate::project;
@@ -24,11 +25,11 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROJECT_MAGIC: &[u8; 8] = b"CONIPROJ";
-/// v0.6 writes format version 3 (adds the PaperConfig + embedded custom
-/// paper height-map block after the 32-byte header). Version 1 (v0.2/v0.3)
-/// and version 2 (v0.4/v0.5) files stay fully readable; old projects only
-/// upgrade to v3 when saved/rewritten, and read-only paths never modify them.
-pub const PROJECT_VERSION: u32 = 3;
+/// v1.0 writes format version 4: adds per-layer clipping flags, impasto
+/// global lighting settings and the trailing impasto height-tile stream
+/// (f16 + lz4). Versions 1..=3 stay fully readable and are upgraded
+/// losslessly only when the project is saved/rewritten.
+pub const PROJECT_VERSION: u32 = 4;
 pub const MIN_READ_VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 32;
 pub const THUMB_SIZE: u32 = 256;
@@ -174,6 +175,82 @@ pub struct LayerMeta {
     pub solid_color: u32,
     pub is_background: bool,
     pub tile_count: u32,
+    /// FR-1002 clipping mask flag (v4).
+    #[serde(default)]
+    pub is_clipped: bool,
+    /// FR-1001 number of impasto height tiles (v4 diagnostics).
+    #[serde(default)]
+    pub impasto_tile_count: u32,
+}
+
+/// Legacy v2/v3 layer metadata layout (bincode is positional, so this exact
+/// struct must never gain or reorder fields).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LayerMetaV2 {
+    id: u32,
+    name: String,
+    is_visible: bool,
+    is_locked: bool,
+    blend_mode: BlendMode,
+    alpha_locked: bool,
+    opacity: f32,
+    solid_color: u32,
+    is_background: bool,
+    tile_count: u32,
+}
+
+/// Legacy v2/v3 project metadata layout (exact v0.4..v0.9 bincode layout).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectMetaV2 {
+    name: String,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    bg_color: u32,
+    stabilizer_level: f32,
+    active_layer_id: u32,
+    next_layer_id: u32,
+    next_layer_number: u32,
+    created_at_ms: i64,
+    modified_at_ms: i64,
+    layers: Vec<LayerMetaV2>,
+}
+
+impl From<ProjectMetaV2> for ProjectMeta {
+    fn from(v2: ProjectMetaV2) -> Self {
+        ProjectMeta {
+            name: v2.name,
+            width: v2.width,
+            height: v2.height,
+            dpi: v2.dpi,
+            bg_color: v2.bg_color,
+            stabilizer_level: v2.stabilizer_level,
+            active_layer_id: v2.active_layer_id,
+            next_layer_id: v2.next_layer_id,
+            next_layer_number: v2.next_layer_number,
+            created_at_ms: v2.created_at_ms,
+            modified_at_ms: v2.modified_at_ms,
+            layers: v2
+                .layers
+                .into_iter()
+                .map(|l| LayerMeta {
+                    id: l.id,
+                    name: l.name,
+                    is_visible: l.is_visible,
+                    is_locked: l.is_locked,
+                    blend_mode: l.blend_mode,
+                    alpha_locked: l.alpha_locked,
+                    opacity: l.opacity,
+                    solid_color: l.solid_color,
+                    is_background: l.is_background,
+                    tile_count: l.tile_count,
+                    is_clipped: false,
+                    impasto_tile_count: 0,
+                })
+                .collect(),
+            impasto_settings: ImpastoGlobalSettings::default(),
+        }
+    }
 }
 
 /// On-disk metadata schema for PROJECT_VERSION 1 (v0.2/v0.3). Never change.
@@ -233,8 +310,11 @@ impl From<ProjectMetaV1> for ProjectMeta {
                     solid_color: l.solid_color,
                     is_background: l.is_background,
                     tile_count: l.tile_count,
+                    is_clipped: false,
+                    impasto_tile_count: 0,
                 })
                 .collect(),
+            impasto_settings: ImpastoGlobalSettings::default(),
         }
     }
 }
@@ -253,6 +333,9 @@ pub struct ProjectMeta {
     pub created_at_ms: i64,
     pub modified_at_ms: i64,
     pub layers: Vec<LayerMeta>,
+    /// FR-1001 global impasto lighting settings (v4).
+    #[serde(default)]
+    pub impasto_settings: ImpastoGlobalSettings,
 }
 
 impl ProjectMeta {
@@ -276,6 +359,8 @@ impl ProjectMeta {
                     "solidColor": l.solid_color,
                     "isBackground": l.is_background,
                     "tileCount": l.tile_count,
+                    "isClipped": l.is_clipped,
+                    "impastoTileCount": l.impasto_tile_count,
                 })
             })
             .collect();
@@ -291,6 +376,13 @@ impl ProjectMeta {
             "modifiedAt": self.modified_at_ms,
             "layerCount": self.draw_layer_count(),
             "layers": layers,
+            "impasto": {
+                "enabled": self.impasto_settings.enabled,
+                "depthScale": self.impasto_settings.depth_scale,
+                "glossiness": self.impasto_settings.glossiness,
+                "lightAzimuthDeg": self.impasto_settings.light_azimuth_deg,
+                "lightElevationDeg": self.impasto_settings.light_elevation_deg,
+            },
         })
         .to_string()
     }
@@ -323,6 +415,8 @@ impl ProjectSnapshot {
                 solid_color: l.solid_color,
                 is_background: l.is_background,
                 tile_count: l.tile_count() as u32,
+                is_clipped: l.is_clipped,
+                impasto_tile_count: l.impasto_tiles.len() as u32,
             })
             .collect();
         Self {
@@ -339,6 +433,7 @@ impl ProjectSnapshot {
                 created_at_ms,
                 modified_at_ms: now,
                 layers,
+                impasto_settings: doc.impasto_settings.sanitized(),
             },
             layers: doc.layers.clone(),
             paper: doc.paper.sanitized(),
@@ -522,6 +617,7 @@ pub fn save_snapshot(path: &Path, snap: &ProjectSnapshot) -> Result<(), String> 
     let meta_bytes = bincode::serialize(&snap.meta).map_err(|e| format!("元数据序列化失败: {}", e))?;
     let meta_packed = lz4_flex::compress_prepend_size(&meta_bytes);
     let mut tiles: Vec<(u32, TileCoord, &Arc<TileData>)> = Vec::new();
+    let mut impasto_tiles: Vec<(u32, TileCoord, &Arc<ImpastoHeightTile>)> = Vec::new();
     for layer in &snap.layers {
         if layer.is_background {
             continue;
@@ -530,6 +626,11 @@ pub fn save_snapshot(path: &Path, snap: &ProjectSnapshot) -> Result<(), String> 
         coords.sort();
         for coord in coords {
             tiles.push((layer.id, *coord, &layer.tiles[coord]));
+        }
+        let mut imp_coords: Vec<&TileCoord> = layer.impasto_tiles.keys().collect();
+        imp_coords.sort();
+        for coord in imp_coords {
+            impasto_tiles.push((layer.id, *coord, &layer.impasto_tiles[coord]));
         }
     }
 
@@ -548,6 +649,20 @@ pub fn save_snapshot(path: &Path, snap: &ProjectSnapshot) -> Result<(), String> 
             out.write_all(&coord.x.to_le_bytes()).map_err(|e| e.to_string())?;
             out.write_all(&coord.y.to_le_bytes()).map_err(|e| e.to_string())?;
             let len = u32::try_from(packed.len()).map_err(|_| "图块数据过大".to_string())?;
+            out.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&packed).map_err(|e| e.to_string())?;
+        }
+        // v4 impasto height tiles (f16 + lz4_flex), appended after RGBA tiles.
+        let imp_count = u32::try_from(impasto_tiles.len())
+            .map_err(|_| "厚涂高度图块数量过大".to_string())?;
+        out.write_all(&imp_count.to_le_bytes()).map_err(|e| e.to_string())?;
+        for (layer_id, coord, arc) in &impasto_tiles {
+            let encoded = arc.encode_f16_bytes();
+            let packed = lz4_flex::compress(&encoded);
+            out.write_all(&layer_id.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&coord.x.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&coord.y.to_le_bytes()).map_err(|e| e.to_string())?;
+            let len = u32::try_from(packed.len()).map_err(|_| "厚涂高度数据过大".to_string())?;
             out.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
             out.write_all(&packed).map_err(|e| e.to_string())?;
         }
@@ -610,6 +725,10 @@ fn read_meta(file: &mut File, version: u32) -> Result<ProjectMeta, String> {
         let v1: ProjectMetaV1 =
             bincode::deserialize(&raw).map_err(|e| format!("元数据解析失败: {}", e))?;
         v1.into()
+    } else if version <= 3 {
+        let v2: ProjectMetaV2 =
+            bincode::deserialize(&raw).map_err(|e| format!("元数据解析失败: {}", e))?;
+        v2.into()
     } else {
         bincode::deserialize(&raw).map_err(|e| format!("元数据解析失败: {}", e))?
     };
@@ -686,7 +805,9 @@ pub fn load_document(path: &Path) -> Result<(Document, ProjectMeta), String> {
             opacity: lm.opacity.clamp(0.0, 1.0),
             solid_color: lm.solid_color,
             is_background: lm.is_background,
+            is_clipped: if lm.is_background { false } else { lm.is_clipped },
             tiles: std::collections::HashMap::new(),
+            impasto_tiles: std::collections::HashMap::new(),
         })
         .collect();
     layers[0].is_locked = true;
@@ -728,6 +849,52 @@ pub fn load_document(path: &Path) -> Result<(Document, ProjectMeta), String> {
             .insert(TileCoord::new(x, y), Arc::new(data));
     }
 
+    // v4 impasto height-tile stream. Older versions have no trailing stream
+    // and simply leave impasto_tiles empty.
+    if header.version >= 4 {
+        file.read_exact(&mut len_buf)
+            .map_err(|e| format!("读取厚涂图块数量失败: {}", e))?;
+        let imp_count = u32::from_le_bytes(len_buf) as usize;
+        if imp_count > max_tiles {
+            return Err("工程厚涂图块数量非法".to_string());
+        }
+        let mut seen_imp: HashSet<(u32, i32, i32)> = HashSet::new();
+        const EXPECTED_F16_BYTES: usize = IMPASTO_TILE_PIXELS * 2;
+        for _ in 0..imp_count {
+            let mut head = [0u8; 16];
+            file.read_exact(&mut head)
+                .map_err(|e| format!("读取厚涂图块头失败: {}", e))?;
+            let layer_id = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+            let x = i32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+            let y = i32::from_le_bytes([head[8], head[9], head[10], head[11]]);
+            let len = u32::from_le_bytes([head[12], head[13], head[14], head[15]]) as usize;
+            if len == 0 || len > EXPECTED_F16_BYTES + 4096 {
+                return Err("厚涂图块数据长度非法".to_string());
+            }
+            if x < 0 || y < 0 || x >= cols || y >= rows {
+                return Err("工程包含越界厚涂图块".to_string());
+            }
+            let Some(&li) = index_by_id.get(&layer_id) else {
+                return Err("厚涂图块引用了不存在的图层".to_string());
+            };
+            if layers[li].is_background {
+                return Err("背景纸层不应包含厚涂图块".to_string());
+            }
+            if !seen_imp.insert((layer_id, x, y)) {
+                return Err("工程包含重复厚涂图块".to_string());
+            }
+            let mut packed = vec![0u8; len];
+            file.read_exact(&mut packed)
+                .map_err(|e| format!("读取厚涂图块数据失败: {}", e))?;
+            let raw = lz4_flex::decompress(&packed, EXPECTED_F16_BYTES)
+                .map_err(|e| format!("厚涂图块解压失败: {}", e))?;
+            let tile = ImpastoHeightTile::decode_f16_bytes(&raw)?;
+            layers[li]
+                .impasto_tiles
+                .insert(TileCoord::new(x, y), Arc::new(tile));
+        }
+    }
+
     if layers.len() < 2 {
         return Err("工程缺少绘图层".to_string());
     }
@@ -760,6 +927,7 @@ pub fn load_document(path: &Path) -> Result<(Document, ProjectMeta), String> {
         next_layer_number,
     );
     doc.set_loaded_paper(paper_config, custom_paper);
+    doc.impasto_settings = meta.impasto_settings.sanitized();
     Ok((doc, meta))
 }
 
@@ -779,6 +947,10 @@ where
     let mut rest = Vec::new();
     file.read_to_end(&mut rest)
         .map_err(|e| format!("读取图块流失败: {}", e))?;
+    if header.version < 4 {
+        // Upgrading pre-v4 layout: no impasto stream yet, write an empty count.
+        rest.extend_from_slice(&0u32.to_le_bytes());
+    }
     mutate(&mut meta);
     meta.modified_at_ms = now_ms();
     let meta_bytes = bincode::serialize(&meta).map_err(|e| format!("元数据序列化失败: {}", e))?;
@@ -819,6 +991,9 @@ pub fn duplicate_project(src: &Path, dst: &Path, name: &str) -> Result<ProjectMe
     let mut rest = Vec::new();
     file.read_to_end(&mut rest)
         .map_err(|e| format!("读取图块流失败: {}", e))?;
+    if header.version < 4 {
+        rest.extend_from_slice(&0u32.to_le_bytes());
+    }
     meta.name = if name.is_empty() {
         format!("{} 副本", meta.name)
     } else {
@@ -970,7 +1145,37 @@ pub(crate) fn write_v2_for_test(path: &Path, snap: &ProjectSnapshot) -> Result<(
         snap.meta.dpi,
         thumb.len(),
     )?;
-    let meta_bytes = bincode::serialize(&snap.meta).map_err(|e| format!("元数据序列化失败: {}", e))?;
+    let meta_v2 = ProjectMetaV2 {
+        name: snap.meta.name.clone(),
+        width: snap.meta.width,
+        height: snap.meta.height,
+        dpi: snap.meta.dpi,
+        bg_color: snap.meta.bg_color,
+        stabilizer_level: snap.meta.stabilizer_level,
+        active_layer_id: snap.meta.active_layer_id,
+        next_layer_id: snap.meta.next_layer_id,
+        next_layer_number: snap.meta.next_layer_number,
+        created_at_ms: snap.meta.created_at_ms,
+        modified_at_ms: snap.meta.modified_at_ms,
+        layers: snap
+            .meta
+            .layers
+            .iter()
+            .map(|l| LayerMetaV2 {
+                id: l.id,
+                name: l.name.clone(),
+                is_visible: l.is_visible,
+                is_locked: l.is_locked,
+                blend_mode: l.blend_mode,
+                alpha_locked: l.alpha_locked,
+                opacity: l.opacity,
+                solid_color: l.solid_color,
+                is_background: l.is_background,
+                tile_count: l.tile_count,
+            })
+            .collect(),
+    };
+    let meta_bytes = bincode::serialize(&meta_v2).map_err(|e| format!("元数据序列化失败: {}", e))?;
     let meta_packed = lz4_flex::compress_prepend_size(&meta_bytes);
     let mut tiles: Vec<(u32, TileCoord, &Arc<TileData>)> = Vec::new();
     for layer in &snap.layers {

@@ -1596,6 +1596,62 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSele
     )
 }
 
+// ---------------------------------------------------------------- v1.0 impasto, clipping, disk-spill history
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetImpastoGlobalSettings(
+    _env: JNIEnv,
+    _this: JObject,
+    enabled: jboolean,
+    depth_scale: jfloat,
+    glossiness: jfloat,
+    azimuth_deg: jfloat,
+    elevation_deg: jfloat,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::SetImpastoGlobalSettings {
+            enabled: enabled != JNI_FALSE,
+            depth_scale,
+            glossiness,
+            light_azimuth_deg: azimuth_deg,
+            light_elevation_deg: elevation_deg,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetLayerClipped(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+    clipped: jboolean,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::SetLayerClipped {
+            id: layer_id.max(0) as u32,
+            clipped: clipped != JNI_FALSE,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeGetUndoRedoHistoryCount(
+    env: JNIEnv,
+    _this: JObject,
+) -> jintArray {
+    let stats = engine::send_sync(|reply| EngineCmd::GetHistoryStats { reply })
+        .unwrap_or_else(|| vec![0, 0, 0, 0, 0]);
+    let counts = vec![
+        stats.first().copied().unwrap_or(0) as i32,
+        stats.get(1).copied().unwrap_or(0) as i32,
+    ];
+    int_array_or_null(&env, &counts)
+}
+
 fn int_array_or_null(env: &JNIEnv, pixels: &[i32]) -> jintArray {
     if pixels.is_empty() {
         return std::ptr::null_mut();

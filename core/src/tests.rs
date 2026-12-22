@@ -88,8 +88,8 @@ fn stroke_is_sparse_and_cow_undo_redo_works() {
 #[test]
 fn undo_stack_is_capped_at_20_steps() {
     let mut doc = Document::new(1024, 1024, PAPER_WHITE);
-    for i in 0..25 {
-        let p = StrokePoint { x: 50.0 + i as f32 * 30.0, y: 50.0, pressure: 1.0 };
+    for i in 0..(MAX_UNDO_STEPS + 5) {
+        let p = StrokePoint { x: 50.0 + (i % 100) as f32 * 8.0, y: 50.0 + (i / 100) as f32 * 60.0, pressure: 1.0 };
         doc.begin_stroke(Tool::Brush, 10.0, 1.0, 0xFF112233, p).unwrap();
         assert!(doc.end_stroke().is_some());
     }

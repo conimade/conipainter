@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Redo
 import androidx.compose.material.icons.rounded.Texture
 import androidx.compose.material.icons.rounded.Undo
+import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -79,6 +80,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
     val drawerHeight = maxHeight * 0.50f
     val brushDrawerHeight = maxHeight * 0.40f
     val paperDrawerHeight = maxHeight * 0.72f
+    val impastoDrawerHeight = maxHeight * 0.62f
     var exportMenuOpen by remember { mutableStateOf(false) }
 
     // ------------------------------------------------ top bar (48dp)
@@ -136,6 +138,21 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                         ui.brushPanelOpen = false
                         ui.layerPanelOpen = false
                         ui.stabilizerPanelOpen = false
+                        ui.impastoPanelOpen = false
+                    }
+                }
+            )
+            Spacer(Modifier.width(3.dp))
+            CompactImpastoTopButton(
+                active = ui.impastoPanelOpen,
+                onClick = {
+                    ui.impastoPanelOpen = !ui.impastoPanelOpen
+                    if (ui.impastoPanelOpen) {
+                        ui.brushPanelOpen = false
+                        ui.layerPanelOpen = false
+                        ui.stabilizerPanelOpen = false
+                        ui.paperPanelOpen = false
+                        ui.impastoFloating = false
                     }
                 }
             )
@@ -153,7 +170,10 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 "图层",
                 {
                     ui.layerPanelOpen = !ui.layerPanelOpen
-                    if (ui.layerPanelOpen) ui.paperPanelOpen = false
+                    if (ui.layerPanelOpen) {
+                        ui.paperPanelOpen = false
+                        ui.impastoPanelOpen = false
+                    }
                 },
                 active = ui.layerPanelOpen
             )
@@ -360,6 +380,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 onClick = {
                     ui.eyedropperMode = false
                     ui.paperPanelOpen = false
+                    ui.impastoPanelOpen = false
                     ui.blenderPanelOpen = false
                     controller.setTool(0)
                     ui.brushPanelOpen = !ui.brushPanelOpen
@@ -387,6 +408,8 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 onClick = {
                     ui.eyedropperMode = false
                     ui.brushPanelOpen = false
+                    ui.paperPanelOpen = false
+                    ui.impastoPanelOpen = false
                     ui.blenderPanelOpen = false
                     controller.setTool(3)
                 },
@@ -401,6 +424,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                     ui.eyedropperMode = false
                     ui.brushPanelOpen = false
                     ui.paperPanelOpen = false
+                    ui.impastoPanelOpen = false
                     controller.setTool(4)
                     ui.blenderPanelOpen = !ui.blenderPanelOpen
                 },
@@ -516,6 +540,37 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
         }
     }
 
+    // ------------------------------------------------ v1.0 FR-1001 impasto lighting bottom drawer
+    AnimatedVisibility(
+        visible = ui.impastoPanelOpen,
+        modifier = Modifier.align(Alignment.BottomCenter),
+        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().height(impastoDrawerHeight),
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            color = CpColors.Panel,
+            border = BorderStroke(1.dp, CpColors.Stroke),
+            shadowElevation = 18.dp
+        ) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .blockCanvasTouches()
+                    .navigationBarsPadding()
+            ) {
+                ImpastoLightingPanel(
+                    controller = controller,
+                    state = state,
+                    compact = true,
+                    onClose = { ui.impastoPanelOpen = false },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+
     // ------------------------------------------------ bottom layer drawer (45% height)
     AnimatedVisibility(
         visible = ui.layerPanelOpen,
@@ -577,6 +632,26 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
         seq = ui.watercolorDryGlowSeq,
         modifier = Modifier.align(Alignment.Center)
     )
+}
+
+@Composable
+private fun CompactImpastoTopButton(active: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        Modifier
+            .clip(shape)
+            .background(if (active) CpColors.AccentDim else Color(0x16FFFFFF))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 7.dp, vertical = 7.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            Icons.Rounded.WbSunny,
+            contentDescription = "厚涂光照 💡",
+            tint = if (active) CpColors.Amber else CpColors.TextPrimary,
+            modifier = Modifier.size(16.dp)
+        )
+    }
 }
 
 @Composable

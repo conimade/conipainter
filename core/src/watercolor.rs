@@ -13,6 +13,7 @@
 
 use crate::layer::Layer;
 use crate::paper::{PaperConfig, PaperTexture};
+use serde::{Deserialize, Serialize};
 use crate::tile::{TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -213,7 +214,7 @@ impl WatercolorBrushId {
 }
 
 /// Active wet fluid tile (256x256). Only alive while moisture > 0.01.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WetFluidTile {
     /// 水膜高度场 [0.0, 1.0]
     pub water_map: Box<[f32]>,
@@ -226,8 +227,11 @@ pub struct WetFluidTile {
     /// Inclusive-exclusive pixel bounds of non-zero fluid/pigment in this
     /// tile: [min_x, min_y, max_x, max_y). Empty when min >= max.
     pub(crate) bounds: [u16; 4],
+    #[serde(skip, default)]
     pub gl_water_tex: u32,
+    #[serde(skip, default)]
     pub gl_pigment_tex: u32,
+    #[serde(default)]
     pub is_evaporated: bool,
 }
 
@@ -276,7 +280,7 @@ impl WetFluidTile {
 
 /// Sparse watercolor layer payload stored on a Layer. `dry_tiles` matches the
 /// owning Layer's tile table; `wet_tiles` holds only currently active fluid.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WatercolorLayerData {
     /// 已固化的静态水彩像素
     pub dry_tiles: HashMap<TileCoord, Arc<TileData>>,
@@ -288,7 +292,12 @@ pub struct WatercolorLayerData {
     pub paper_heights: HashMap<TileCoord, Arc<[f32]>>,
     /// Creation order used to accelerate evaporation of the oldest tiles.
     pub tile_birth: HashMap<TileCoord, u64>,
+    #[serde(default = "default_next_birth")]
     pub next_birth: u64,
+}
+
+fn default_next_birth() -> u64 {
+    1
 }
 
 impl Default for WatercolorLayerData {

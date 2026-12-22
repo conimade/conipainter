@@ -45,6 +45,7 @@ import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Redo
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Texture
+import androidx.compose.material.icons.rounded.WbSunny
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.DropdownMenu
@@ -118,6 +119,8 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
     var dockedLayerY by remember { mutableFloatStateOf(48f) }
     var dockedPaperX by remember { mutableFloatStateOf(64f) }
     var dockedPaperY by remember { mutableFloatStateOf(48f) }
+    var dockedImpastoX by remember { mutableFloatStateOf(430f) }
+    var dockedImpastoY by remember { mutableFloatStateOf(48f) }
 
     // FR-505: clamp floating panel coordinates inside the visible screen after
     // rotation / resize.
@@ -144,6 +147,13 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
         val maxY = (screenH - PainterUiState.PAPER_FLOAT_H).coerceAtLeast(0f)
         ui.paperFloatX = (ui.paperFloatX + dx).coerceIn(0f, maxX)
         ui.paperFloatY = (ui.paperFloatY + dy).coerceIn(0f, maxY)
+    }
+
+    fun moveImpastoPanel(dx: Float, dy: Float) {
+        val maxX = (screenW - PainterUiState.IMPASTO_FLOAT_W).coerceAtLeast(0f)
+        val maxY = (screenH - PainterUiState.IMPASTO_FLOAT_H).coerceAtLeast(0f)
+        ui.impastoFloatX = (ui.impastoFloatX + dx).coerceIn(0f, maxX)
+        ui.impastoFloatY = (ui.impastoFloatY + dy).coerceIn(0f, maxY)
     }
 
     // FR-505: all chrome fades in/out over 180 ms; pure-canvas fullscreen
@@ -215,6 +225,22 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                         ui.layerPanelOpen = false
                     } else {
                         ui.paperFloating = false
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                ToolRailButton(
+                    Icons.Rounded.WbSunny,
+                    "厚涂光照",
+                    ui.impastoPanelOpen && !ui.impastoFloating
+                ) {
+                    ui.eyedropperMode = false
+                    ui.impastoPanelOpen = !ui.impastoPanelOpen
+                    if (ui.impastoPanelOpen) {
+                        ui.brushPanelOpen = false
+                        ui.layerPanelOpen = false
+                        ui.paperPanelOpen = false
+                    } else {
+                        ui.impastoFloating = false
                     }
                 }
                 Spacer(Modifier.height(6.dp))
@@ -400,6 +426,54 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                 }
             }
 
+            // ------------------------------------------------ v1.0 FR-1001 impasto lighting panel (dockable/floating)
+            AnimatedVisibility(
+                visible = ui.impastoPanelOpen && !ui.impastoFloating,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 434.dp, top = contentTop)
+                    .fillMaxHeight(),
+                enter = expandHorizontally(expandFrom = Alignment.Start) + fadeIn(),
+                exit = shrinkHorizontally(shrinkTowards = Alignment.Start) + fadeOut()
+            ) {
+                Surface(
+                    modifier = Modifier.width(PainterUiState.IMPASTO_FLOAT_W.dp).fillMaxHeight(),
+                    color = CpColors.Panel,
+                    border = BorderStroke(1.dp, CpColors.Stroke),
+                    shadowElevation = 14.dp
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .blockCanvasTouches()
+                            .navigationBarsPadding()
+                            .onGloballyPositioned { coords ->
+                                val pos = coords.positionInRoot()
+                                dockedImpastoX = pos.x / density.density
+                                dockedImpastoY = pos.y / density.density
+                            }
+                    ) {
+                        ImpastoLightingPanel(
+                            controller = controller,
+                            state = state,
+                            compact = false,
+                            onClose = {
+                                ui.impastoPanelOpen = false
+                                ui.impastoFloating = false
+                            },
+                            onDragStart = { ui.detachImpastoPanel(dockedImpastoX, dockedImpastoY) },
+                            onDrag = { dx, dy -> moveImpastoPanel(dx, dy) },
+                            onDragEnd = {
+                                if (!ui.snapImpastoPanelIfNearEdge(screenW)) {
+                                    ui.clampFloatingPanels(screenW, screenH)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            }
+
             // ------------------------------------------------ flood fill property capsule
             if (state.tool == 3 && !ui.eyedropperMode && !ui.colorDropActive) {
                 FillOptionsCapsule(
@@ -541,6 +615,24 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                             }
                         },
                         active = ui.paperPanelOpen,
+                        accent = CpColors.Amber
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    PillButton(
+                        Icons.Rounded.WbSunny,
+                        "厚涂光照 💡",
+                        {
+                            ui.impastoPanelOpen = !ui.impastoPanelOpen
+                            if (ui.impastoPanelOpen) {
+                                ui.brushPanelOpen = false
+                                ui.layerPanelOpen = false
+                                ui.paperPanelOpen = false
+                                ui.stylusSettingsOpen = false
+                            } else {
+                                ui.impastoFloating = false
+                            }
+                        },
+                        active = ui.impastoPanelOpen,
                         accent = CpColors.Amber
                     )
                     Spacer(Modifier.weight(1f))
@@ -743,6 +835,45 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                             onDrag = { dx, dy -> movePaperPanel(dx, dy) },
                             onDragEnd = {
                                 if (!ui.snapPaperPanelIfNearEdge(screenW)) {
+                                    ui.clampFloatingPanels(screenW, screenH)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            }
+
+            // ------------------------------------------------ v1.0 detached floating impasto lighting panel
+            if (ui.impastoFloating && ui.impastoPanelOpen) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .offset(x = ui.impastoFloatX.dp, y = ui.impastoFloatY.dp)
+                        .width(PainterUiState.IMPASTO_FLOAT_W.dp)
+                        .height(PainterUiState.IMPASTO_FLOAT_H.dp)
+                        .alpha(0.93f)
+                        .blockCanvasTouches()
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xE615181F),
+                        border = BorderStroke(1.dp, Color(0x55FFFFFF)),
+                        shadowElevation = 18.dp
+                    ) {
+                        ImpastoLightingPanel(
+                            controller = controller,
+                            state = state,
+                            compact = false,
+                            onClose = {
+                                ui.impastoFloating = false
+                                ui.impastoPanelOpen = false
+                            },
+                            onDragStart = {},
+                            onDrag = { dx, dy -> moveImpastoPanel(dx, dy) },
+                            onDragEnd = {
+                                if (!ui.snapImpastoPanelIfNearEdge(screenW)) {
                                     ui.clampFloatingPanels(screenW, screenH)
                                 }
                             },

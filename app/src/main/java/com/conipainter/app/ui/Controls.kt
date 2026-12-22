@@ -621,6 +621,29 @@ fun LayerPanel(
         }
     }
 
+    fun toggleClip(layer: LayerUi) {
+        if (layer.isBackground) return
+        val next = !layer.isClipped
+        val ok = controller.setLayerClipped(layer.id, next)
+        if (ok) {
+            try {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            } catch (_: Throwable) {
+            }
+            Toast.makeText(
+                context,
+                if (next) "已创建剪贴蒙版 ↳" else "已取消剪贴蒙版",
+                Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            Toast.makeText(
+                context,
+                if (next) "无法剪贴：需要下方基底图层，且链长不超过 15 层" else "无法取消剪贴",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     fun computeTarget(pointerYInRoot: Float): Int {
         val id = dragLayerId ?: return -1
         val remaining = drawLayers.filter { it.id != id }
@@ -784,6 +807,15 @@ fun LayerPanel(
                 ) {
                     if (sel != null && !sel.isBackground) toggleAlphaLock(sel)
                 }
+                CapsuleAction(
+                    if (sel?.isClipped == true) "剪贴蒙版 ↳ 已启用" else "剪贴蒙版 ↳",
+                    enabled = sel != null && !sel.isBackground &&
+                        (sel.isClipped || (selIndex >= 0 && selIndex + 1 < state.layers.size)),
+                    active = sel?.isClipped == true,
+                    activeColor = CpColors.Amber
+                ) {
+                    if (sel != null && !sel.isBackground) toggleClip(sel)
+                }
                 CapsuleAction("清空", canClear) {
                     if (sel != null) controller.clearLayer(sel.id)
                 }
@@ -819,7 +851,12 @@ fun LayerPanel(
                                 dragTargetIndex = computeTarget(dragStartRootY + dragDeltaY)
                             },
                             onDragEnd = { finishDrag() },
-                            onToggleAlphaLock = { toggleAlphaLock(layer) }
+                            onToggleAlphaLock = {
+                                // FR-1002: two-finger right swipe toggles clipping
+                                // when Alpha lock is already on; otherwise it
+                                // toggles Alpha lock.
+                                if (layer.alphaLocked) toggleClip(layer) else toggleAlphaLock(layer)
+                            }
                         )
                         Spacer(Modifier.height(5.dp))
                     }
@@ -1011,9 +1048,18 @@ private fun LayerRow(
                     Modifier.clickable { controller.selectLayer(layer.id) }
                 } else Modifier
             )
-            .padding(start = 3.dp, end = 4.dp, top = 5.dp, bottom = 5.dp)
+            .padding(start = if (layer.isClipped) 19.dp else 3.dp, end = 4.dp, top = 5.dp, bottom = 5.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            if (layer.isClipped) {
+                Text(
+                    "↳",
+                    color = CpColors.Amber,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(end = 1.dp)
+                )
+            }
             IconButton(
                 onClick = { controller.setLayerVisibility(layer.id, !layer.isVisible) },
                 modifier = Modifier.size(28.dp)
@@ -1076,6 +1122,24 @@ private fun LayerRow(
                             Text(
                                 "Alpha锁定",
                                 color = Color(0xFF93C5FD),
+                                fontSize = 8.5.sp,
+                                maxLines = 1
+                            )
+                        }
+                        if (layer.isClipped) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "剪贴蒙版",
+                                color = CpColors.Amber,
+                                fontSize = 8.5.sp,
+                                maxLines = 1
+                            )
+                        }
+                        if (layer.impastoTileCount > 0) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "厚涂",
+                                color = Color(0xFFFDE68A),
                                 fontSize = 8.5.sp,
                                 maxLines = 1
                             )

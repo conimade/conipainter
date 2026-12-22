@@ -7,6 +7,7 @@ use crate::brush_preset::{
 };
 use crate::brush_studio::{BrushDescriptor, BrushLibrary};
 use crate::document::{render_layer_thumbnail_argb, Document, MAX_DRAW_LAYERS};
+use crate::impasto::ImpastoGlobalSettings;
 use crate::layer::BlendMode;
 use crate::paper::{
     generate_custom_paper_from_png, load_custom_paper_cache, render_paper_preview,
@@ -95,6 +96,20 @@ pub enum EngineCmd {
     CancelLayerBlendPreview { id: u32 },
     /// v0.4 FR-402: alpha lock toggle.
     SetLayerAlphaLocked { id: u32, locked: bool, reply: Sender<bool> },
+    /// v1.0 FR-1002: clipping mask toggle (PSD semantics).
+    SetLayerClipped { id: u32, clipped: bool, reply: Sender<bool> },
+    /// v1.0 FR-1001: global impasto lighting console settings.
+    SetImpastoGlobalSettings {
+        enabled: bool,
+        depth_scale: f32,
+        glossiness: f32,
+        light_azimuth_deg: f32,
+        light_elevation_deg: f32,
+        reply: Sender<bool>,
+    },
+    /// v1.0 FR-1003: undo/redo depth + spill diagnostics
+    /// [undo_depth, redo_depth, hot_undo, undo_spill_files, max_steps].
+    GetHistoryStats { reply: Sender<Vec<u32>> },
     /// v0.4 FR-403 structural operations (document bottom->top indices).
     MoveLayer { from_index: u32, to_index: u32, reply: Sender<bool> },
     DuplicateLayer { id: u32, reply: Sender<i32> },
@@ -390,6 +405,10 @@ struct LayerUi {
     is_watercolor: bool,
     /// v0.9 active wet simulation badge (💧湿润中).
     is_wet: bool,
+    /// v1.0 FR-1002 clipping mask flag.
+    is_clipped: bool,
+    /// v1.0 FR-1001 impasto height tile count.
+    impasto_tile_count: usize,
 }
 
 #[derive(Serialize)]
@@ -512,6 +531,13 @@ struct UiSnapshot {
     any_wet_layer: bool,
     needs_watercolor_layer: bool,
     active_wet_tile_count: usize,
+    // v1.0 impasto lighting console state
+    impasto_enabled: bool,
+    impasto_depth_scale: f32,
+    impasto_glossiness: f32,
+    impasto_light_azimuth_deg: f32,
+    impasto_light_elevation_deg: f32,
+    impasto_undo_spill_enabled: bool,
 }
 
 #[derive(PartialEq)]
@@ -992,6 +1018,8 @@ impl EngineState {
                     content_revision: self.layer_content_rev(l.id),
                     is_watercolor: is_wc,
                     is_wet: is_wet,
+                    is_clipped: l.is_clipped,
+                    impasto_tile_count: l.impasto_tiles.len(),
                 }
             })
             .collect();
@@ -1109,6 +1137,12 @@ impl EngineState {
             any_wet_layer: self.doc.has_active_watercolor(),
             needs_watercolor_layer: selected_wc_brush.is_some() && !active_is_wc,
             active_wet_tile_count: self.doc.active_wet_tile_count(),
+            impasto_enabled: self.doc.impasto_settings.enabled,
+            impasto_depth_scale: self.doc.impasto_settings.depth_scale,
+            impasto_glossiness: self.doc.impasto_settings.glossiness,
+            impasto_light_azimuth_deg: self.doc.impasto_settings.light_azimuth_deg,
+            impasto_light_elevation_deg: self.doc.impasto_settings.light_elevation_deg,
+            impasto_undo_spill_enabled: self.doc.history.spill_enabled(),
         };
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
     }
@@ -1694,6 +1728,9 @@ impl EngineState {
             .map(|m| m.created_at_ms)
             .unwrap_or_else(project_v2::now_ms);
         self.doc = doc;
+        if let Some(dir) = self.storage_dir.clone() {
+            self.doc.history.attach_spill_for_storage(&dir);
+        }
         self.project_name = name;
         self.project_created_at = created;
         self.project_path = path;
@@ -2215,6 +2252,50 @@ impl EngineState {
                 }
                 let _ = reply.send(ok);
             }
+            EngineCmd::SetLayerClipped { id, clipped, reply } => {
+                let ok = self.doc.set_layer_clipped(id, clipped);
+                if ok {
+                    self.after_structural_change();
+                } else {
+                    self.push_message("无法修改剪贴蒙版（背景层或超过 15 层链）");
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::SetImpastoGlobalSettings {
+                enabled,
+                depth_scale,
+                glossiness,
+                light_azimuth_deg,
+                light_elevation_deg,
+                reply,
+            } => {
+                let settings = ImpastoGlobalSettings {
+                    enabled,
+                    depth_scale,
+                    glossiness,
+                    light_azimuth_deg,
+                    light_elevation_deg,
+                };
+                let applied = self.doc.set_impasto_settings(settings);
+                let _ = applied;
+                self.paint_dirty = true;
+                self.schedule_autosave();
+                let _ = reply.send(true);
+            }
+            EngineCmd::GetHistoryStats { reply } => {
+                let stats = vec![
+                    self.doc.history.undo_depth() as u32,
+                    self.doc.history.redo_depth() as u32,
+                    self.doc.history.hot_undo_len() as u32,
+                    self.doc
+                        .history
+                        .spill_dir()
+                        .map(|_| 1u32)
+                        .unwrap_or(0),
+                    self.doc.history.effective_max_steps() as u32,
+                ];
+                let _ = reply.send(stats);
+            }
             EngineCmd::MoveLayer { from_index, to_index, reply } => {
                 self.cancel_blend_preview();
                 let ok = self.doc.move_layer(from_index as usize, to_index as usize);
@@ -2711,6 +2792,7 @@ impl EngineState {
             },
             EngineCmd::CloseProject { reply } => {
                 self.flush_autosave_sync();
+                self.doc.history.cleanup_spill_files();
                 let _ = self.saver_tx.send(SaverMsg::Shutdown);
                 if let Some(join) = self.saver_join.take() {
                     let _ = join.join();
@@ -2724,6 +2806,7 @@ impl EngineState {
             }
             EngineCmd::Shutdown { reply } => {
                 self.flush_autosave_sync();
+                self.doc.history.cleanup_spill_files();
                 let _ = self.saver_tx.send(SaverMsg::Shutdown);
                 if let Some(join) = self.saver_join.take() {
                     let _ = join.join();
@@ -2944,6 +3027,9 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         blender_sample_all_layers: false,
         blender_size: BlenderPresetId::JustAddWater.default_size(),
     };
+    if let Some(dir) = state.storage_dir.clone() {
+        state.doc.history.attach_spill_for_storage(&dir);
+    }
     if state.brush_library.loaded_from_disk {
         let desc = state.brush_library.selected();
         state.v07_active = true;

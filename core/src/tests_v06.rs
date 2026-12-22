@@ -561,9 +561,9 @@ fn v06_project_v3_roundtrip_embeds_paper_and_custom_map() {
     assert_eq!(&bytes[0..8], b"CONIPROJ");
     assert_eq!(
         u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-        3
+        4
     );
-    assert_eq!(project_v2::PROJECT_VERSION, 3);
+    assert_eq!(project_v2::PROJECT_VERSION, 4);
 
     // Thumbnail and metadata remain readable through the v3 paper block.
     let thumb = project_v2::read_thumbnail(&p).unwrap();
@@ -661,7 +661,7 @@ fn legacy_v1_v2_projects_load_with_default_fine_sketch_paper() {
             bytes_upgraded[10],
             bytes_upgraded[11]
         ]),
-        3
+        4
     );
     let (upgraded, meta_up) = project_v2::load_document(&v2).unwrap();
     assert_eq!(meta_up.name, "升级后的作品");

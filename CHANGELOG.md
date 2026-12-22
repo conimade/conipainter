@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.0.0
+
+- **FR-1001 厚涂 Impasto 独立高度通道**：油画厚涂/粉彩/画刀笔刷拥有与 RGBA 分离的高度瓦片（256×256 GL_R16F，f16 每瓦片 128KB，仅厚涂笔刷懒分配；新增 `impasto_depth` 字段并随笔刷库持久化，笔刷包升级 PACK_VERSION 3 且兼容读取 v1/v2 包）。内置 `厚涂猪鬃刷`（oil-16）、`金属画刀（Palette Knife）`（oil-19）等厚涂笔刷；画刀压平并重塑原有起伏，在单侧留下高光脊线。
+- **FR-1001 厚涂光照**：GPU 高度累积到 RGBA16F 屏幕高度场，`ImpastoLighting.frag` 以 3×3 Sobel 重建法线并计算 Blinn-Phong：`clamp(dot(normal, lightDir), 0.35, 1.15)`、`specPower = mix(8, 96, glossiness)`、`spec = pow(max(dot(normal, halfVec), 0), specPower) * glossiness * 0.65`，`litRgb = baseColor.rgb * diff + vec3(spec) * baseColor.a`，alpha ≤ 1e-4 原样通过；新增【厚涂光照 💡】浮动面板（平板可分离停靠/浮动，手机底部抽屉），含可拖动虚拟光照球（中心=85° 仰角、边缘=15°、圆周=方位角）、高度深度 0~2 与光泽度 5%~100% 滑杆，拖动实时重绘。
+- **FR-1002 剪贴蒙版**：`Layer.is_clipped` 按 Photoshop 语义锁定到下方最近的非剪贴基底图层 alpha（`out_rgba *= base.a`），保留自身混合模式与不透明度；基底隐藏时同步隐藏；最多 15 层链式剪贴；移动基底离开时自动解除上方连续剪贴图层，删除基底同样自动解除；图层面板 16dp 缩进与 ↳ 标记、`[剪贴蒙版 ↳]` 胶囊、双指右滑（已开启 Alpha 锁时切换剪贴，否则切换 Alpha 锁）；全链操作进入撤销/重做。
+- **FR-1003 磁盘溢出撤销/重做**：历史容量提升至 250 步（移除 20 步上限）；最新 20 步常驻内存，更早快照由后台 I/O 线程以 `bincode + lz4_flex` 溢出到私有缓存 `undo_spill/step_XXXX.bin`；后台预取使冷恢复 <15ms；热内存占用 ≤40MB；空闲磁盘 <150MB 时动态降为 30 步上限；关闭/切换工程时清理全部溢出文件并保留顺序恢复。
+- **FR-1004 50 图层与 4K 商用工程**：绘制图层上限提升至 50（界面显示 `(x/50)`），支持 4096×4096 画布；`.coniproj` 升级为 **v4**：`LayerMeta` 追加 `is_clipped`/`impasto_tile_count`，`ProjectMeta` 追加 `impasto_settings`，RGBA 瓦片流后追加高度瓦片流（f16 + LZ4）；仍只读兼容 v1/v2/v3 与旧版 v0.1 `CONI` 工程，仅在保存时无损迁移；PSD 导入/导出、复制与缩略图路径保持兼容。
+- **接口与版本**：新增 JNI `nativeSetImpastoGlobalSettings`、`nativeSetLayerClipped`、`nativeGetUndoRedoHistoryCount`；应用 versionCode 10 / versionName `1.0.0`，Rust crate 版本 `1.0.0`。
+
 ## v0.9.0
 
 - **FR-901 5 款真实水彩笔刷**：内置 `湿润晕染 Wet Wash`、`水痕洗染 Fringe Brush`、`盐粒结晶 Salt Texture`、`干刷飞白 Dry Brush`、`清水稀释 Clear Water`（纯水膜、不沉积颜料），位于笔刷库既有“水彩”分类。

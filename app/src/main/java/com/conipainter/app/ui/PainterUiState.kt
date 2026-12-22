@@ -31,6 +31,8 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         const val LAYER_FLOAT_H = 440f
         const val PAPER_FLOAT_W = 360f
         const val PAPER_FLOAT_H = 540f
+        const val IMPASTO_FLOAT_W = 300f
+        const val IMPASTO_FLOAT_H = 400f
         const val SNAP_EDGE_DP = 24f
     }
 
@@ -112,8 +114,27 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         brushStudioOpen = true
         brushPanelOpen = false
         paperPanelOpen = false
+        impastoPanelOpen = false
         layerPanelOpen = false
         stabilizerPanelOpen = false
+    }
+
+    /** v1.0 FR-1001: impasto lighting console (tablet floating panel, compact drawer). */
+    var impastoPanelOpen by mutableStateOf(false)
+    var impastoFloating by mutableStateOf(false)
+    var impastoFloatX by mutableFloatStateOf(0f)
+    var impastoFloatY by mutableFloatStateOf(0f)
+
+    fun detachImpastoPanel(x: Float, y: Float) {
+        impastoFloating = true
+        impastoPanelOpen = true
+        impastoFloatX = x
+        impastoFloatY = y
+    }
+
+    fun dockImpastoPanel() {
+        impastoFloating = false
+        impastoPanelOpen = true
     }
 
     /** v0.6 FR-602: paper console drawer (compact) / side panel or floating window (tablet). */
@@ -129,6 +150,7 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
             colorFloating = false
             stylusSettingsOpen = false
             paperPanelOpen = false
+            impastoPanelOpen = false
             brushPanelOpen = false
             brushStudioOpen = false
         }
@@ -187,6 +209,12 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
             paperFloatX = paperFloatX.coerceIn(0f, maxX)
             paperFloatY = paperFloatY.coerceIn(0f, maxY)
         }
+        if (impastoFloating) {
+            val maxX = (screenW - IMPASTO_FLOAT_W).coerceAtLeast(0f)
+            val maxY = (screenH - IMPASTO_FLOAT_H).coerceAtLeast(0f)
+            impastoFloatX = impastoFloatX.coerceIn(0f, maxX)
+            impastoFloatY = impastoFloatY.coerceIn(0f, maxY)
+        }
     }
 
     fun snapColorPanelIfNearEdge(screenW: Float): Boolean {
@@ -216,6 +244,17 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         if (paperFloatX < SNAP_EDGE_DP || right < SNAP_EDGE_DP) {
             paperFloating = false
             paperPanelOpen = true
+            return true
+        }
+        return false
+    }
+
+    fun snapImpastoPanelIfNearEdge(screenW: Float): Boolean {
+        if (!impastoFloating) return false
+        val right = screenW - (impastoFloatX + IMPASTO_FLOAT_W)
+        if (impastoFloatX < SNAP_EDGE_DP || right < SNAP_EDGE_DP) {
+            impastoFloating = false
+            impastoPanelOpen = true
             return true
         }
         return false

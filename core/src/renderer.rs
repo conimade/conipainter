@@ -16,6 +16,11 @@ struct GpuTile {
     tex: glow::Texture,
 }
 
+struct GpuHeightTile {
+    tex: glow::Texture,
+    revision: u64,
+}
+
 const TILE_VS: &str = r#"#version 300 es
 layout(location = 0) in vec2 aUnit;
 uniform mat4 uMvp;
@@ -98,11 +103,67 @@ void main() {
 }
 "#;
 
+/// FR-1001: packs a layer's impasto height tile (GL_R16F, unit 3) weighted
+/// by its paint coverage (color tile unit 0 alpha * layer opacity) into the
+/// screen-size total height field.
+const HEIGHT_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uHeightTex;
+uniform sampler2D uColorTex;
+uniform float uOpacity;
+out vec4 outColor;
+void main() {
+    float h = texture(uHeightTex, vUv).r;
+    float a = clamp(texture(uColorTex, vUv).a * uOpacity, 0.0, 1.0);
+    outColor = vec4(vec3(h * a), a);
+}
+"#;
+
+/// FR-1001 `ImpastoLighting.frag`: 3x3 Sobel normals from the total height
+/// field + Blinn-Phong diffuse/specular post-process over the final composite.
+const IMPASTO_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+out vec4 fragColor;
+uniform sampler2D uColorTex;
+uniform sampler2D uTotalHeightTex;
+uniform vec2 uTexelSize;
+uniform vec3 uLightDir;
+uniform float uDepthScale;
+uniform float uGlossiness;
+void main() {
+    vec4 baseColor = texture(uColorTex, vUv);
+    if (baseColor.a <= 1e-4) { fragColor = baseColor; return; }
+    float tl = texture(uTotalHeightTex, vUv + vec2(-uTexelSize.x, -uTexelSize.y)).r;
+    float t  = texture(uTotalHeightTex, vUv + vec2(0.0,           -uTexelSize.y)).r;
+    float tr = texture(uTotalHeightTex, vUv + vec2( uTexelSize.x, -uTexelSize.y)).r;
+    float l  = texture(uTotalHeightTex, vUv + vec2(-uTexelSize.x,  0.0)).r;
+    float r  = texture(uTotalHeightTex, vUv + vec2( uTexelSize.x,  0.0)).r;
+    float bl = texture(uTotalHeightTex, vUv + vec2(-uTexelSize.x,  uTexelSize.y)).r;
+    float b  = texture(uTotalHeightTex, vUv + vec2(0.0,            uTexelSize.y)).r;
+    float br = texture(uTotalHeightTex, vUv + vec2( uTexelSize.x,  uTexelSize.y)).r;
+    float dX = (tr + 2.0 * r + br) - (tl + 2.0 * l + bl);
+    float dY = (bl + 2.0 * b + br) - (tl + 2.0 * t + tr);
+    vec3 normal = normalize(vec3(-dX * uDepthScale, -dY * uDepthScale, 1.0));
+    vec3 viewDir = vec3(0.0, 0.0, 1.0);
+    vec3 halfVec = normalize(uLightDir + viewDir);
+    float diff = clamp(dot(normal, uLightDir), 0.35, 1.15);
+    float specPower = mix(8.0, 96.0, uGlossiness);
+    float spec = max(pow(max(dot(normal, halfVec), 0.0), specPower) * uGlossiness * 0.65, 0.0);
+    vec3 litRgb = baseColor.rgb * diff + vec3(spec) * baseColor.a;
+    fragColor = vec4(litRgb, baseColor.a);
+}
+"#;
+
 const BLEND_FS: &str = r#"#version 300 es
 precision highp float;
 in vec2 vUv;
 uniform highp sampler2D uDst;
 uniform highp sampler2D uSrc;
+uniform highp sampler2D uMask;
+uniform int uMaskMode;
+uniform float uMaskAlpha;
 uniform float uLayerOpacity;
 uniform int uBlendMode;
 out vec4 outColor;
@@ -169,6 +230,12 @@ vec3 blend_rgb(int mode, vec3 cb, vec3 cs) {
 void main() {
     vec4 dst = texture(uDst, vUv);
     vec4 src = texture(uSrc, vUv) * uLayerOpacity;
+    // FR-1002 clipping chain: out_rgba *= base_layer.a in screen space.
+    if (uMaskMode == 1) {
+        src *= texture(uMask, vUv).a * uMaskAlpha;
+    } else if (uMaskMode == 2) {
+        src *= uMaskAlpha;
+    }
     float sa = src.a;
     if (sa <= 1e-5) {
         outColor = dst;
@@ -544,17 +611,35 @@ unsafe fn create_render_target(
     w: i32,
     h: i32,
 ) -> Result<(glow::Framebuffer, glow::Texture), String> {
+    create_render_target_fmt(
+        gl,
+        w,
+        h,
+        glow::RGBA as i32,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+    )
+}
+
+unsafe fn create_render_target_fmt(
+    gl: &glow::Context,
+    w: i32,
+    h: i32,
+    internal_format: i32,
+    format: u32,
+    ty: u32,
+) -> Result<(glow::Framebuffer, glow::Texture), String> {
     let tex = gl.create_texture()?;
     gl.bind_texture(glow::TEXTURE_2D, Some(tex));
     gl.tex_image_2d(
         glow::TEXTURE_2D,
         0,
-        glow::RGBA as i32,
+        internal_format,
         w,
         h,
         0,
-        glow::RGBA,
-        glow::UNSIGNED_BYTE,
+        format,
+        ty,
         None,
     );
     gl.tex_parameter_i32(
@@ -614,6 +699,9 @@ pub struct Renderer {
     hover_prog: glow::Program,
     pred_prog: glow::Program,
     paper_prog: glow::Program,
+    /// FR-1001 impasto lighting post-process and height accumulation.
+    impasto_prog: glow::Program,
+    height_prog: glow::Program,
     /// v0.7 FR-702 single-DrawCall instanced dab batcher.
     dab_batcher: InstancedDabBatcher,
     /// v0.6 FR-601 active paper 512x512 GL_R8 height map (256 KiB VRAM).
@@ -626,12 +714,18 @@ pub struct Renderer {
     fbo_b: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
     /// Isolated single-layer target used as the blend shader source.
     layer_fbo: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
+    /// FR-1002 screen-space alpha copy of the current clipping base layer.
+    base_fbo: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
+    /// FR-1001 screen-size total impasto height field (RGBA16F).
+    height_fbo: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
     /// v0.5 FR-501 ephemeral predicted-stroke FBO, cleared every frame.
     predicted_fbo: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
     front_is_b: bool,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     gpu_tiles: HashMap<(u32, TileCoord), GpuTile>,
+    /// FR-1001 GL_R16F height tile cache, keyed by layer + tile coord.
+    gpu_heights: HashMap<(u32, TileCoord), GpuHeightTile>,
     surface_w: i32,
     surface_h: i32,
     pub frame_count: u64,
@@ -712,6 +806,8 @@ impl Renderer {
                 glow::Program,
                 glow::Program,
                 glow::Program,
+                glow::Program,
+                glow::Program,
                 glow::VertexArray,
                 glow::Buffer,
                 InstancedDabBatcher,
@@ -726,6 +822,8 @@ impl Renderer {
             let hover_prog = compile_program(&gl, HOVER_VS, HOVER_FS)?;
             let pred_prog = compile_program(&gl, PRED_VS, PRED_FS)?;
             let paper_prog = compile_program(&gl, PAPER_VS, PAPER_RELIEF_FS)?;
+            let impasto_prog = compile_program(&gl, BLIT_VS, IMPASTO_FS)?;
+            let height_prog = compile_program(&gl, TILE_VS, HEIGHT_FS)?;
             let dab_batcher = InstancedDabBatcher::new(&gl)?;
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
@@ -751,6 +849,8 @@ impl Renderer {
                 hover_prog,
                 pred_prog,
                 paper_prog,
+                impasto_prog,
+                height_prog,
                 vao,
                 vbo,
                 dab_batcher,
@@ -767,6 +867,8 @@ impl Renderer {
                 hover_prog,
                 pred_prog,
                 paper_prog,
+                impasto_prog,
+                height_prog,
                 vao,
                 vbo,
                 dab_batcher,
@@ -785,17 +887,22 @@ impl Renderer {
                 hover_prog,
                 pred_prog,
                 paper_prog,
+                impasto_prog,
+                height_prog,
                 dab_batcher,
                 paper_tex: None,
                 paper_key: None,
                 fbo: None,
                 fbo_b: None,
                 layer_fbo: None,
+                base_fbo: None,
+                height_fbo: None,
                 predicted_fbo: None,
                 front_is_b: false,
                 vao,
                 vbo,
                 gpu_tiles: HashMap::new(),
+                gpu_heights: HashMap::new(),
                 surface_w,
                 surface_h,
                 frame_count: 0,
@@ -823,6 +930,9 @@ impl Renderer {
             for (_, tile) in self.gpu_tiles.drain() {
                 self.gl.delete_texture(tile.tex);
             }
+            for (_, tile) in self.gpu_heights.drain() {
+                self.gl.delete_texture(tile.tex);
+            }
         }
     }
 
@@ -834,9 +944,20 @@ impl Renderer {
             .filter(|(id, _)| *id == layer_id)
             .cloned()
             .collect();
+        let hkeys: Vec<(u32, TileCoord)> = self
+            .gpu_heights
+            .keys()
+            .filter(|(id, _)| *id == layer_id)
+            .cloned()
+            .collect();
         unsafe {
             for key in keys {
                 if let Some(tile) = self.gpu_tiles.remove(&key) {
+                    self.gl.delete_texture(tile.tex);
+                }
+            }
+            for key in hkeys {
+                if let Some(tile) = self.gpu_heights.remove(&key) {
                     self.gl.delete_texture(tile.tex);
                 }
             }
@@ -920,6 +1041,8 @@ impl Renderer {
                 &mut self.fbo,
                 &mut self.fbo_b,
                 &mut self.layer_fbo,
+                &mut self.base_fbo,
+                &mut self.height_fbo,
                 &mut self.predicted_fbo,
             ] {
                 if let Some((fbo, tex, _, _)) = slot.take() {
@@ -935,6 +1058,27 @@ impl Renderer {
             self.fbo_b = Some((b_fbo, b_tex, w, h));
             self.layer_fbo = Some((l_fbo, l_tex, w, h));
             self.predicted_fbo = Some((p_fbo, p_tex, w, h));
+            self.base_fbo = match create_render_target(&self.gl, w, h) {
+                Ok((f, t)) => Some((f, t, w, h)),
+                Err(err) => {
+                    log::warn!("clipping base target unavailable: {}", err);
+                    None
+                }
+            };
+            self.height_fbo = match create_render_target_fmt(
+                &self.gl,
+                w,
+                h,
+                glow::RGBA16F as i32,
+                glow::RGBA,
+                glow::HALF_FLOAT,
+            ) {
+                Ok((f, t)) => Some((f, t, w, h)),
+                Err(err) => {
+                    log::warn!("impasto height target unavailable: {}", err);
+                    None
+                }
+            };
             self.front_is_b = false;
             self.gl.bind_texture(glow::TEXTURE_2D, None);
         }
@@ -1033,6 +1177,14 @@ impl Renderer {
         let sh = self.surface_h;
         let gl = &self.gl;
         let gpu_tiles = &mut self.gpu_tiles;
+        let gpu_heights = &mut self.gpu_heights;
+        let base_target = self.base_fbo;
+        let height_target = self.height_fbo;
+        let impasto_cfg = doc.impasto_settings.sanitized();
+        let impasto_on = impasto_cfg.enabled;
+        let has_impasto = doc.layers.iter().any(|l| {
+            !l.is_background && l.is_visible && l.opacity > 0.0 && !l.impasto_tiles.is_empty()
+        });
         let canvas_w = doc.width;
         let canvas_h = doc.height;
         let mvp = viewport.mvp(canvas_w, canvas_h).to_cols_array();
@@ -1184,9 +1336,52 @@ impl Renderer {
 
             // ---- Stage 2: per-layer FBO -> GLSL blend Ping-Pong
             let mut front_is_b = false;
-            for layer in doc.layers.iter() {
+            let mut base_mask_layer: Option<u32> = None;
+            if impasto_on && has_impasto {
+                if let Some((hfbo, _, _, _)) = height_target {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(hfbo));
+                    gl.viewport(0, 0, sw, sh);
+                    gl.disable(glow::BLEND);
+                    gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                    gl.clear(glow::COLOR_BUFFER_BIT);
+                }
+            }
+            for (idx, layer) in doc.layers.iter().enumerate() {
                 if layer.is_background || !layer.is_visible || layer.opacity <= 0.0 {
                     continue;
+                }
+                // FR-1002: clipped layers lock to their base layer alpha and
+                // hide with the base when it is hidden or transparent.
+                let mut clip_mask_mode: i32 = 0;
+                let mut clip_mask_alpha: f32 = 1.0;
+                let mut clip_mask_tex: Option<glow::Texture> = None;
+                if layer.is_clipped {
+                    let mut bi = idx;
+                    while bi > 0 && doc.layers[bi].is_clipped {
+                        bi -= 1;
+                    }
+                    if doc.layers[bi].is_clipped {
+                        continue;
+                    }
+                    let base = &doc.layers[bi];
+                    if !base.is_visible || base.opacity <= 0.0 {
+                        continue;
+                    }
+                    if base.is_background {
+                        let ba = argb_to_rgba(base.solid_color)[3] as f32 / 255.0
+                            * base.opacity.clamp(0.0, 1.0);
+                        if ba <= 0.0 {
+                            continue;
+                        }
+                        clip_mask_mode = 2;
+                        clip_mask_alpha = ba;
+                    } else if base_mask_layer == Some(base.id) && base_target.is_some() {
+                        clip_mask_mode = 1;
+                        clip_mask_alpha = base.opacity.clamp(0.0, 1.0);
+                        clip_mask_tex = base_target.map(|(_, t, _, _)| t);
+                    } else {
+                        continue;
+                    }
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(layer_fbo));
                 gl.viewport(0, 0, sw, sh);
@@ -1288,6 +1483,145 @@ impl Renderer {
                     gl.draw_arrays(glow::TRIANGLES, 0, 6);
                 }
 
+                // FR-1001: accumulate this layer's GL_R16F height tiles
+                // into the screen-size total height field.
+                if impasto_on && has_impasto && !layer.impasto_tiles.is_empty() {
+                    if let Some((hfbo, _, _, _)) = height_target {
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(hfbo));
+                        gl.viewport(0, 0, sw, sh);
+                        gl.enable(glow::BLEND);
+                        gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                        gl.use_program(Some(self.height_prog));
+                        let loc_h_mvp = gl.get_uniform_location(self.height_prog, "uMvp");
+                        let loc_h_rect = gl.get_uniform_location(self.height_prog, "uRect");
+                        let loc_h_tex = gl.get_uniform_location(self.height_prog, "uHeightTex");
+                        let loc_h_col = gl.get_uniform_location(self.height_prog, "uColorTex");
+                        let loc_h_op = gl.get_uniform_location(self.height_prog, "uOpacity");
+                        gl.uniform_matrix_4_f32_slice(loc_h_mvp.as_ref(), false, &mvp);
+                        gl.uniform_1_i32(loc_h_tex.as_ref(), 3);
+                        gl.uniform_1_i32(loc_h_col.as_ref(), 0);
+                        gl.uniform_1_f32(loc_h_op.as_ref(), layer.opacity);
+                        for (coord, h_arc) in &layer.impasto_tiles {
+                            let x = coord.x as f32 * TILE_SIZE_I32 as f32;
+                            let y = coord.y as f32 * TILE_SIZE_I32 as f32;
+                            if !viewport.canvas_rect_visible(
+                                x,
+                                y,
+                                TILE_SIZE as f32,
+                                TILE_SIZE as f32,
+                                canvas_w,
+                                canvas_h,
+                            ) {
+                                continue;
+                            }
+                            let ckey = (layer.id, *coord);
+                            let Some(color_tex) = gpu_tiles.get(&ckey).map(|g| g.tex) else {
+                                continue;
+                            };
+                            let existing = gpu_heights
+                                .get(&ckey)
+                                .filter(|g| g.revision == h_arc.revision)
+                                .map(|g| g.tex);
+                            let htex = match existing {
+                                Some(tex) => tex,
+                                None => {
+                                    let tex = gl.create_texture()?;
+                                    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                                    gl.tex_parameter_i32(
+                                        glow::TEXTURE_2D,
+                                        glow::TEXTURE_MIN_FILTER,
+                                        glow::LINEAR as i32,
+                                    );
+                                    gl.tex_parameter_i32(
+                                        glow::TEXTURE_2D,
+                                        glow::TEXTURE_MAG_FILTER,
+                                        glow::LINEAR as i32,
+                                    );
+                                    gl.tex_parameter_i32(
+                                        glow::TEXTURE_2D,
+                                        glow::TEXTURE_WRAP_S,
+                                        glow::CLAMP_TO_EDGE as i32,
+                                    );
+                                    gl.tex_parameter_i32(
+                                        glow::TEXTURE_2D,
+                                        glow::TEXTURE_WRAP_T,
+                                        glow::CLAMP_TO_EDGE as i32,
+                                    );
+                                    gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                                    let hbytes = std::slice::from_raw_parts(
+                                        h_arc.heights.as_ptr() as *const u8,
+                                        h_arc.heights.len() * 4,
+                                    );
+                                    gl.tex_image_2d(
+                                        glow::TEXTURE_2D,
+                                        0,
+                                        glow::R16F as i32,
+                                        TILE_SIZE as i32,
+                                        TILE_SIZE as i32,
+                                        0,
+                                        glow::RED,
+                                        glow::FLOAT,
+                                        Some(hbytes),
+                                    );
+                                    if let Some(old) = gpu_heights.insert(
+                                        ckey,
+                                        GpuHeightTile {
+                                            tex,
+                                            revision: h_arc.revision,
+                                        },
+                                    ) {
+                                        gl.delete_texture(old.tex);
+                                    }
+                                    tex
+                                }
+                            };
+                            gl.active_texture(glow::TEXTURE3);
+                            gl.bind_texture(glow::TEXTURE_2D, Some(htex));
+                            gl.active_texture(glow::TEXTURE0);
+                            gl.bind_texture(glow::TEXTURE_2D, Some(color_tex));
+                            gl.uniform_4_f32(
+                                loc_h_rect.as_ref(),
+                                x,
+                                y,
+                                TILE_SIZE as f32,
+                                TILE_SIZE as f32,
+                            );
+                            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                        }
+                        gl.active_texture(glow::TEXTURE3);
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+                    }
+                }
+
+                // FR-1002: snapshot a base layer's alpha for clipped children.
+                if !layer.is_clipped {
+                    let next_clipped = doc
+                        .layers
+                        .get(idx + 1)
+                        .map(|l| l.is_clipped)
+                        .unwrap_or(false);
+                    if next_clipped {
+                        if let Some((bfbo, _, _, _)) = base_target {
+                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(bfbo));
+                            gl.viewport(0, 0, sw, sh);
+                            gl.disable(glow::BLEND);
+                            gl.use_program(Some(self.blit_prog));
+                            let loc_cp = gl.get_uniform_location(self.blit_prog, "uTex");
+                            gl.uniform_1_i32(loc_cp.as_ref(), 0);
+                            gl.active_texture(glow::TEXTURE0);
+                            gl.bind_texture(glow::TEXTURE_2D, Some(layer_tex));
+                            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                            base_mask_layer = Some(layer.id);
+                        } else {
+                            base_mask_layer = None;
+                        }
+                    } else {
+                        base_mask_layer = None;
+                    }
+                }
+
                 // Blend this layer over the running composite into the other
                 // ping-pong target, using the same formula as blend.rs.
                 // front_is_b selects where the running composite currently
@@ -1309,27 +1643,75 @@ impl Renderer {
                 gl.bind_texture(glow::TEXTURE_2D, Some(layer_tex));
                 let loc_b_src = gl.get_uniform_location(self.blend_prog, "uSrc");
                 gl.uniform_1_i32(loc_b_src.as_ref(), 1);
+                let loc_b_mask = gl.get_uniform_location(self.blend_prog, "uMask");
+                gl.uniform_1_i32(loc_b_mask.as_ref(), 2);
+                let loc_b_mask_mode = gl.get_uniform_location(self.blend_prog, "uMaskMode");
+                gl.uniform_1_i32(loc_b_mask_mode.as_ref(), clip_mask_mode);
+                let loc_b_mask_alpha = gl.get_uniform_location(self.blend_prog, "uMaskAlpha");
+                gl.uniform_1_f32(loc_b_mask_alpha.as_ref(), clip_mask_alpha);
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(
+                    glow::TEXTURE_2D,
+                    if clip_mask_mode == 1 { clip_mask_tex } else { None },
+                );
                 let loc_b_op = gl.get_uniform_location(self.blend_prog, "uLayerOpacity");
                 gl.uniform_1_f32(loc_b_op.as_ref(), layer.opacity);
                 let loc_b_mode = gl.get_uniform_location(self.blend_prog, "uBlendMode");
                 gl.uniform_1_i32(loc_b_mode.as_ref(), layer.blend_mode.as_u32() as i32);
                 gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, None);
                 gl.active_texture(glow::TEXTURE0);
                 front_is_b = !front_is_b;
             }
             self.front_is_b = front_is_b;
 
-            // ---- Stage 3: blit the final composite to the window surface
+            // ---- Stage 3: impasto lighting post-process or plain blit to
+            // the window surface.
             let front_tex = if front_is_b { tex_b } else { tex_a };
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
             gl.viewport(0, 0, sw, sh);
             gl.disable(glow::BLEND);
-            gl.use_program(Some(self.blit_prog));
             let loc_blit = gl.get_uniform_location(self.blit_prog, "uTex");
-            gl.uniform_1_i32(loc_blit.as_ref(), 0);
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, Some(front_tex));
-            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            let height_tex = if impasto_on && has_impasto {
+                height_target.map(|(_, t, _, _)| t)
+            } else {
+                None
+            };
+            if let Some(h_tex) = height_tex {
+                gl.use_program(Some(self.impasto_prog));
+                let loc_i_color = gl.get_uniform_location(self.impasto_prog, "uColorTex");
+                let loc_i_height = gl.get_uniform_location(self.impasto_prog, "uTotalHeightTex");
+                let loc_i_texel = gl.get_uniform_location(self.impasto_prog, "uTexelSize");
+                let loc_i_light = gl.get_uniform_location(self.impasto_prog, "uLightDir");
+                let loc_i_depth = gl.get_uniform_location(self.impasto_prog, "uDepthScale");
+                let loc_i_gloss = gl.get_uniform_location(self.impasto_prog, "uGlossiness");
+                gl.uniform_1_i32(loc_i_color.as_ref(), 0);
+                gl.uniform_1_i32(loc_i_height.as_ref(), 1);
+                gl.uniform_2_f32(
+                    loc_i_texel.as_ref(),
+                    1.0 / sw as f32,
+                    1.0 / sh as f32,
+                );
+                let ld = impasto_cfg.light_dir();
+                gl.uniform_3_f32(loc_i_light.as_ref(), ld[0], ld[1], ld[2]);
+                gl.uniform_1_f32(loc_i_depth.as_ref(), impasto_cfg.depth_scale);
+                gl.uniform_1_f32(loc_i_gloss.as_ref(), impasto_cfg.glossiness);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(front_tex));
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(h_tex));
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.active_texture(glow::TEXTURE0);
+            } else {
+                gl.use_program(Some(self.blit_prog));
+                gl.uniform_1_i32(loc_blit.as_ref(), 0);
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(front_tex));
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+            }
 
             // ---- v0.5 FR-501: overlay predicted dabs on top of the composite
             if !predicted.is_empty() {
@@ -1381,6 +1763,8 @@ impl Drop for Renderer {
                 &mut self.fbo,
                 &mut self.fbo_b,
                 &mut self.layer_fbo,
+                &mut self.base_fbo,
+                &mut self.height_fbo,
                 &mut self.predicted_fbo,
             ] {
                 if let Some((fbo, tex, _, _)) = slot.take() {

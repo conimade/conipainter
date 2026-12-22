@@ -18,6 +18,7 @@ pub mod document;
 pub mod engine;
 pub mod flood_fill;
 pub mod history;
+pub mod impasto;
 pub mod layer;
 pub mod paper;
 pub mod project;
@@ -58,3 +59,6 @@ mod tests_v08;
 
 #[cfg(test)]
 mod tests_v09;
+
+#[cfg(test)]
+mod tests_v10;

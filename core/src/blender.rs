@@ -617,6 +617,7 @@ pub fn blender_descriptor(
         brightness_jitter: 0.0,
         blend_enabled: true,
         blend: params,
+        impasto_depth: 0.0,
     }
 }
 

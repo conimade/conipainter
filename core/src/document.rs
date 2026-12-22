@@ -18,6 +18,7 @@ use crate::history::{
 use crate::watercolor::{
     natural_dry_seconds, simulate_layer_watercolor, stamp_watercolor_pixels, WatercolorBrushId, WatercolorBrushParams, WatercolorDab, WatercolorLayerData,
 };
+use crate::impasto::{apply_height_dab_pixel, ImpastoGlobalSettings, ImpastoHeightTile};
 use crate::layer::{argb_to_rgba, BlendMode, Layer};
 use crate::paper::{
     default_brush_grain, texture_for, BrushGrainParams, PaperConfig, PaperStroke, PaperTexture,
@@ -28,7 +29,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const CANVAS_DEFAULT: u32 = 2048;
-pub const MAX_DRAW_LAYERS: usize = 30;
+pub const MAX_DRAW_LAYERS: usize = 50;
 pub const BACKGROUND_LAYER_ID: u32 = 1;
 pub const FIRST_PAINT_LAYER_ID: u32 = 2;
 
@@ -80,6 +81,13 @@ pub struct ActiveStroke {
     pub watercolor_brush: Option<WatercolorBrushId>,
     /// v0.9 pre-stroke watercolor layer snapshot (undo/cancel restores it).
     pub watercolor_before: Option<WatercolorUndoData>,
+    /// FR-1001: impasto height gain for this stroke (0 = no height writes).
+    pub impasto_depth: f32,
+    /// FR-1001: palette knife flatten + one-sided ridge mode.
+    pub impasto_flatten: bool,
+    /// Pre-stroke impasto height snapshots for undo/cancel.
+    pub impasto_before: HashMap<TileCoord, Option<Arc<ImpastoHeightTile>>>,
+    pub impasto_touched: Vec<TileCoord>,
 }
 
 impl ActiveStroke {
@@ -128,6 +136,8 @@ pub struct Document {
     pub watercolor: HashMap<u32, WatercolorLayerData>,
     /// v0.9 FR-902 active real-watercolor simulation parameters.
     pub watercolor_params: WatercolorBrushParams,
+    /// FR-1001 global impasto lighting settings (persisted in .coniproj v4).
+    pub impasto_settings: ImpastoGlobalSettings,
 }
 
 impl Document {
@@ -160,6 +170,7 @@ impl Document {
             next_stroke_seed: 1,
             watercolor: HashMap::new(),
             watercolor_params: WatercolorBrushParams::default(),
+            impasto_settings: ImpastoGlobalSettings::default(),
         }
     }
 
@@ -196,6 +207,7 @@ impl Document {
             next_stroke_seed: 1,
             watercolor: HashMap::new(),
             watercolor_params: WatercolorBrushParams::default(),
+            impasto_settings: ImpastoGlobalSettings::default(),
         }
     }
 
@@ -287,8 +299,32 @@ impl Document {
             return false;
         }
         self.bake_all_watercolor();
+        let before_layers = self.layers.clone();
+        let before_active = self.active_layer_id;
+        let unclip_children: Vec<u32> = if !self.layers[index].is_clipped {
+            self.layers[index + 1..]
+                .iter()
+                .take_while(|l| l.is_clipped)
+                .map(|l| l.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let layer = self.layers.remove(index);
-        self.history.push(HistoryOp::LayerDeleted { layer, index });
+        if unclip_children.is_empty() {
+            self.history.push(HistoryOp::LayerDeleted { layer, index });
+        } else {
+            for child in unclip_children {
+                if let Some(pos) = self.layer_index(child) {
+                    self.layers[pos].is_clipped = false;
+                }
+            }
+            if self.active_layer_id == id {
+                self.ensure_active_layer();
+            }
+            self.push_tree_snapshot(before_layers, before_active);
+            return true;
+        }
         if self.active_layer_id == id {
             self.ensure_active_layer();
         }
@@ -361,8 +397,37 @@ impl Document {
         self.bake_all_watercolor();
         let before_layers = self.layers.clone();
         let before_active = self.active_layer_id;
+        let moved_id = self.layers[from_index].id;
+        let moved_was_base = !self.layers[from_index].is_clipped;
+        let clipped_children: Vec<u32> = if moved_was_base {
+            self.layers[from_index + 1..]
+                .iter()
+                .take_while(|l| l.is_clipped)
+                .map(|l| l.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let layer = self.layers.remove(from_index);
         self.layers.insert(to_index, layer);
+        // FR-1002: moving a base layer away auto-unclips the contiguous
+        // clipped layers that were attached to it above.
+        for child in clipped_children {
+            let Some(mut pos) = self.layer_index(child) else {
+                continue;
+            };
+            // Walk down to the nearest non-clipped base (index 0 is background).
+            let mut base = pos;
+            while base > 0 && self.layers[base].is_clipped {
+                base -= 1;
+            }
+            if self.layers[base].id != moved_id {
+                if let Some(p) = self.layer_index(child) {
+                    pos = p;
+                    self.layers[pos].is_clipped = false;
+                }
+            }
+        }
         self.push_tree_snapshot(before_layers, before_active);
         true
     }
@@ -508,12 +573,13 @@ impl Document {
             return false;
         }
         let _ = self.bake_watercolor_layer(id);
-        if self.layers[index].tiles.is_empty() {
+        if self.layers[index].tiles.is_empty() && self.layers[index].impasto_tiles.is_empty() {
             return true;
         }
         let before_layers = self.layers.clone();
         let before_active = self.active_layer_id;
         self.layers[index].tiles.clear();
+        self.layers[index].impasto_tiles.clear();
         self.push_tree_snapshot(before_layers, before_active);
         true
     }
@@ -568,6 +634,71 @@ impl Document {
             after: locked,
         });
         true
+    }
+
+    /// FR-1002 clipping mask (PSD semantics): clips this layer to the alpha of
+    /// the nearest non-clipped base layer below it. Supports chains of up to
+    /// 15 clipped layers; clipped layers keep their own blend mode and opacity.
+    pub fn set_layer_clipped(&mut self, id: u32, clipped: bool) -> bool {
+        let Some(index) = self.layer_index(id) else {
+            return false;
+        };
+        if self.layers[index].is_background || index == 0 {
+            return false;
+        }
+        let before = self.layers[index].is_clipped;
+        if before == clipped {
+            return true;
+        }
+        if clipped {
+            // Locate the base layer and verify the chain length including
+            // this layer stays within 15 clipped layers.
+            let mut base = index;
+            while base > 0 && self.layers[base].is_clipped {
+                base -= 1;
+            }
+            if base == index {
+                if index == 0 {
+                    return false;
+                }
+                base = index - 1;
+                while base > 0 && self.layers[base].is_clipped {
+                    base -= 1;
+                }
+            }
+            let chain_len = self.layers[base + 1..=index]
+                .iter()
+                .filter(|l| l.is_clipped || l.id == id)
+                .count();
+            if chain_len > 15 {
+                return false;
+            }
+            // A layer with no layer below cannot clip (background is valid
+            // base, index 0 is background which is never selectable itself).
+            if base >= index {
+                return false;
+            }
+        }
+        self.layers[index].is_clipped = clipped;
+        self.history.push(HistoryOp::LayerClipped {
+            layer_id: id,
+            before,
+            after: clipped,
+        });
+        true
+    }
+
+    pub fn is_layer_clipped(&self, id: u32) -> bool {
+        self.layer(id).map(|l| l.is_clipped).unwrap_or(false)
+    }
+
+    /// Number of contiguous clipped layers in the chain above a base layer.
+    pub fn clipped_chain_len_after(&self, index: usize) -> usize {
+        self.layers
+            .iter()
+            .skip(index + 1)
+            .take_while(|l| l.is_clipped)
+            .count()
     }
 
     pub fn select_layer(&mut self, id: u32) -> bool {
@@ -654,6 +785,12 @@ impl Document {
     /// v0.9 FR-902: updates the active real-watercolor physical parameters.
     pub fn set_watercolor_params(&mut self, params: WatercolorBrushParams) {
         self.watercolor_params = params.sanitized();
+    }
+
+    /// FR-1001: updates and clamps the global impasto lighting settings.
+    pub fn set_impasto_settings(&mut self, settings: ImpastoGlobalSettings) -> ImpastoGlobalSettings {
+        self.impasto_settings = settings.sanitized();
+        self.impasto_settings
     }
 
     /// v0.9: creates a dedicated watercolor layer (UI "新建水彩层（💧）").
@@ -929,6 +1066,10 @@ impl Document {
             blend: None,
             watercolor_brush: None,
             watercolor_before: None,
+            impasto_depth: 0.0,
+            impasto_flatten: false,
+            impasto_before: HashMap::new(),
+            impasto_touched: Vec::new(),
         };
         let touched = stamp_dab(
             &mut self.layers,
@@ -1056,6 +1197,10 @@ impl Document {
                 blend: None,
                 watercolor_brush: Some(wc_brush),
                 watercolor_before: Some(before),
+                impasto_depth: 0.0,
+                impasto_flatten: false,
+                impasto_before: HashMap::new(),
+                impasto_touched: Vec::new(),
             };
             let touched = self.stamp_watercolor_dabs(&mut stroke, &first_dabs);
             for c in &touched {
@@ -1103,11 +1248,19 @@ impl Document {
             mask: HashMap::new(),
             touched_order: Vec::new(),
             paper,
-            descriptor: Some(d),
+            descriptor: Some(d.clone()),
             v07_gen: Some(gen),
             blend,
             watercolor_brush: None,
             watercolor_before: None,
+            impasto_depth: if !is_eraser && self.impasto_settings.enabled {
+                d.impasto_depth * self.impasto_settings.depth_scale
+            } else {
+                0.0
+            },
+            impasto_flatten: !is_eraser && d.uuid == "builtin-oil-19",
+            impasto_before: HashMap::new(),
+            impasto_touched: Vec::new(),
         };
         let mut set: HashSet<TileCoord> = HashSet::new();
         for dab in &first_dabs {
@@ -1209,7 +1362,7 @@ impl Document {
                 }
             }
         }
-        if stroke.touched_order.is_empty() {
+        if stroke.touched_order.is_empty() && stroke.impasto_touched.is_empty() {
             return None;
         }
         let layer_id = stroke.layer_id;
@@ -1218,10 +1371,17 @@ impl Document {
             let before = stroke.before.remove(coord).unwrap_or(None);
             modified_tiles.push((*coord, before));
         }
+        let mut impasto_modified = Vec::with_capacity(stroke.impasto_touched.len());
+        for coord in &stroke.impasto_touched {
+            if let Some(before) = stroke.impasto_before.remove(coord) {
+                impasto_modified.push((*coord, before));
+            }
+        }
         self.history.push(HistoryOp::Tiles(UndoStep {
             layer_id,
             modified_tiles,
             watercolor: stroke.watercolor_before.take(),
+            impasto_modified,
         }));
         Some(layer_id)
     }
@@ -1256,6 +1416,18 @@ impl Document {
                         }
                         None => {
                             layer.tiles.remove(coord);
+                        }
+                    }
+                }
+            }
+            for coord in &stroke.impasto_touched {
+                if let Some(before) = stroke.impasto_before.remove(coord) {
+                    match before {
+                        Some(arc) => {
+                            layer.impasto_tiles.insert(*coord, arc);
+                        }
+                        None => {
+                            layer.impasto_tiles.remove(coord);
                         }
                     }
                 }
@@ -1340,9 +1512,11 @@ impl Document {
                     layer_tiles: reverse_tiles,
                     state: reverse_state,
                 }),
+                impasto_modified: Vec::new(),
             };
         }
         let mut reverse = Vec::with_capacity(step.modified_tiles.len());
+        let mut reverse_impasto = Vec::with_capacity(step.impasto_modified.len());
         if let Some(index) = self.layer_index(layer_id) {
             let layer = &mut self.layers[index];
             for (coord, replacement) in step.modified_tiles {
@@ -1352,11 +1526,19 @@ impl Document {
                 };
                 reverse.push((coord, current));
             }
+            for (coord, replacement) in step.impasto_modified {
+                let current = match replacement {
+                    Some(arc) => layer.impasto_tiles.insert(coord, arc),
+                    None => layer.impasto_tiles.remove(&coord),
+                };
+                reverse_impasto.push((coord, current));
+            }
         }
         UndoStep {
             layer_id,
             modified_tiles: reverse,
             watercolor: None,
+            impasto_modified: reverse_impasto,
         }
     }
 
@@ -1455,6 +1637,20 @@ impl Document {
                     self.layers[pos].alpha_locked = before;
                 }
                 HistoryOp::LayerAlphaLock {
+                    layer_id,
+                    before,
+                    after,
+                }
+            }
+            HistoryOp::LayerClipped {
+                layer_id,
+                before,
+                after,
+            } => {
+                if let Some(pos) = self.layer_index(layer_id) {
+                    self.layers[pos].is_clipped = before;
+                }
+                HistoryOp::LayerClipped {
                     layer_id,
                     before,
                     after,
@@ -1561,6 +1757,20 @@ impl Document {
                     after,
                 }
             }
+            HistoryOp::LayerClipped {
+                layer_id,
+                before,
+                after,
+            } => {
+                if let Some(pos) = self.layer_index(layer_id) {
+                    self.layers[pos].is_clipped = after;
+                }
+                HistoryOp::LayerClipped {
+                    layer_id,
+                    before,
+                    after,
+                }
+            }
             HistoryOp::TreeSnapshot {
                 before_layers,
                 before_active_layer_id,
@@ -1587,6 +1797,22 @@ impl Document {
 
     // ----------------------------------------------------------------- sampling
 
+    /// FR-1002: nearest non-clipped base layer for a clipped layer.
+    fn clipping_base_index(layers: &[Layer], index: usize) -> Option<usize> {
+        if index == 0 || !layers[index].is_clipped {
+            return None;
+        }
+        let mut j = index;
+        while j > 0 && layers[j].is_clipped {
+            j -= 1;
+        }
+        if layers[j].is_clipped {
+            None
+        } else {
+            Some(j)
+        }
+    }
+
     /// CPU composite of a single canvas pixel, returned as straight
     /// RGBA8888. Fallback for the GPU eyedropper (and used by unit tests).
     pub fn composite_pixel_rgba(&self, x: i32, y: i32) -> Option<[u8; 4]> {
@@ -1594,7 +1820,7 @@ impl Document {
             return None;
         }
         let mut out = [0f32; 4];
-        for layer in &self.layers {
+        for (idx, layer) in self.layers.iter().enumerate() {
             if !layer.is_visible {
                 continue;
             }
@@ -1602,6 +1828,39 @@ impl Document {
             if lo <= 0.0 {
                 continue;
             }
+            // FR-1002: clipped layers lock to their base layer's alpha and
+            // hide with the base. Each clipped layer keeps its own blend mode.
+            let clip_mask = if layer.is_clipped {
+                match Self::clipping_base_index(&self.layers, idx) {
+                    Some(base_idx) => {
+                        let base = &self.layers[base_idx];
+                        if !base.is_visible {
+                            continue;
+                        }
+                        let mut base_a = if base.is_background {
+                            argb_to_rgba(base.solid_color)[3] as f32 / 255.0
+                        } else {
+                            let c = TileCoord::from_canvas_px(x, y);
+                            match base.tiles.get(&c) {
+                                Some(arc) => {
+                                    let bx = (x - c.x * TILE_SIZE_I32) as usize;
+                                    let by = (y - c.y * TILE_SIZE_I32) as usize;
+                                    arc.pixels[TileData::pixel_offset(bx, by) + 3] as f32 / 255.0
+                                }
+                                None => 0.0,
+                            }
+                        };
+                        base_a *= base.opacity.clamp(0.0, 1.0);
+                        if base_a <= 0.0 {
+                            continue;
+                        }
+                        base_a
+                    }
+                    None => continue,
+                }
+            } else {
+                1.0
+            };
             if layer.is_background {
                 let [r, g, b, a] = argb_to_rgba(layer.solid_color);
                 let sa = (a as f32 / 255.0) * lo;
@@ -1628,11 +1887,11 @@ impl Document {
             if a8 == 0 {
                 continue;
             }
-            let sa = a8 as f32 / 255.0 * lo;
+            let sa = a8 as f32 / 255.0 * lo * clip_mask;
             let src = [
-                arc.pixels[off] as f32 / 255.0 * lo,
-                arc.pixels[off + 1] as f32 / 255.0 * lo,
-                arc.pixels[off + 2] as f32 / 255.0 * lo,
+                arc.pixels[off] as f32 / 255.0 * lo * clip_mask,
+                arc.pixels[off + 1] as f32 / 255.0 * lo * clip_mask,
+                arc.pixels[off + 2] as f32 / 255.0 * lo * clip_mask,
                 sa,
             ];
             source_over_blend(&mut out, layer.blend_mode, src);
@@ -1878,7 +2137,7 @@ pub fn composite_layers_rgba(layers: &[Layer], width: u32, height: u32) -> Vec<u
     // Premultiplied RGBA float (0.0..1.0).
     let mut out = vec![0f32; w * h * 4];
 
-    for layer in layers {
+    for (idx, layer) in layers.iter().enumerate() {
         if !layer.is_visible {
             continue;
         }
@@ -1887,16 +2146,34 @@ pub fn composite_layers_rgba(layers: &[Layer], width: u32, height: u32) -> Vec<u
             continue;
         }
         let mode = layer.blend_mode;
+        // FR-1002 clipping mask: lock to the nearest non-clipped base alpha.
+        let clip_mask = if layer.is_clipped {
+            match clip_base_index(layers, idx) {
+                Some(base_idx) => {
+                    let base = &layers[base_idx];
+                    if !base.is_visible {
+                        continue;
+                    }
+                    base_layer_alpha(base) * base.opacity.clamp(0.0, 1.0)
+                }
+                None => continue,
+            }
+        } else {
+            1.0
+        };
+        if clip_mask <= 0.0 {
+            continue;
+        }
         if layer.is_background {
             let [r, g, b, a] = argb_to_rgba(layer.solid_color);
-            let sa = (a as f32 / 255.0) * layer_opacity;
+            let sa = (a as f32 / 255.0) * layer_opacity * clip_mask;
             if sa <= 0.0 {
                 continue;
             }
             let src = [
-                r as f32 / 255.0 * sa,
-                g as f32 / 255.0 * sa,
-                b as f32 / 255.0 * sa,
+                r as f32 / 255.0 * layer_opacity * clip_mask,
+                g as f32 / 255.0 * layer_opacity * clip_mask,
+                b as f32 / 255.0 * layer_opacity * clip_mask,
                 sa,
             ];
             for px in out.chunks_exact_mut(4) {
@@ -1926,11 +2203,23 @@ pub fn composite_layers_rgba(layers: &[Layer], width: u32, height: u32) -> Vec<u
                     if a8 == 0 {
                         continue;
                     }
-                    let sa = a8 as f32 / 255.0 * layer_opacity;
+                    let mask = if layer.is_clipped {
+                        match clip_base_index(layers, idx) {
+                            Some(base_idx) => base_pixel_alpha(&layers[base_idx], px_x, py)
+                                * layers[base_idx].opacity.clamp(0.0, 1.0),
+                            None => 0.0,
+                        }
+                    } else {
+                        1.0
+                    };
+                    if mask <= 0.0 {
+                        continue;
+                    }
+                    let sa = a8 as f32 / 255.0 * layer_opacity * mask;
                     let src = [
-                        tile[toff] as f32 / 255.0 * layer_opacity,
-                        tile[toff + 1] as f32 / 255.0 * layer_opacity,
-                        tile[toff + 2] as f32 / 255.0 * layer_opacity,
+                        tile[toff] as f32 / 255.0 * layer_opacity * mask,
+                        tile[toff + 1] as f32 / 255.0 * layer_opacity * mask,
+                        tile[toff + 2] as f32 / 255.0 * layer_opacity * mask,
                         sa,
                     ];
                     let doff = row_dst + (px_x as usize) * 4;
@@ -1962,11 +2251,49 @@ pub fn composite_layers_rgba(layers: &[Layer], width: u32, height: u32) -> Vec<u
     bytes
 }
 
+/// Nearest non-clipped base layer below `index` for a clipped layer.
+fn clip_base_index(layers: &[Layer], index: usize) -> Option<usize> {
+    if index == 0 || !layers[index].is_clipped {
+        return None;
+    }
+    let mut j = index;
+    while j > 0 && layers[j].is_clipped {
+        j -= 1;
+    }
+    if layers[j].is_clipped {
+        None
+    } else {
+        Some(j)
+    }
+}
+
+fn base_layer_alpha(base: &Layer) -> f32 {
+    if base.is_background {
+        argb_to_rgba(base.solid_color)[3] as f32 / 255.0
+    } else {
+        1.0
+    }
+}
+
+fn base_pixel_alpha(base: &Layer, x: i32, y: i32) -> f32 {
+    if base.is_background {
+        return argb_to_rgba(base.solid_color)[3] as f32 / 255.0;
+    }
+    let coord = TileCoord::new(x.div_euclid(TILE_SIZE_I32), y.div_euclid(TILE_SIZE_I32));
+    let Some(arc) = base.tiles.get(&coord) else {
+        return 0.0;
+    };
+    let lx = (x - coord.x * TILE_SIZE_I32) as usize;
+    let ly = (y - coord.y * TILE_SIZE_I32) as usize;
+    arc.pixels[TileData::pixel_offset(lx, ly) + 3] as f32 / 255.0
+}
+
 /// Bakes one tile region of the full layer stack (bottom -> top) into
 /// premultiplied RGBA pixels for pixels where at least one content layer
 /// (a layer whose id is in content_ids) has non-zero alpha. The result is the
 /// exact visual composite over the backdrop so a Normal merged layer placed
-/// above that backdrop reproduces the same colours.
+/// above that backdrop reproduces the same colours. Clipping masks are
+/// honoured identically to the full-canvas composite.
 fn composite_tile_layer(
     layers: &[&Layer],
     content_ids: &HashSet<u32>,
@@ -1976,9 +2303,13 @@ fn composite_tile_layer(
     let mut any = false;
     for i in 0..TILE_SIZE * TILE_SIZE {
         let off = i * 4;
+        let lx = (i % TILE_SIZE) as i32;
+        let ly = (i / TILE_SIZE) as i32;
+        let px_x = coord.x * TILE_SIZE_I32 + lx;
+        let py = coord.y * TILE_SIZE_I32 + ly;
         let mut acc = [0f32; 4];
         let mut has_content = false;
-        for layer in layers {
+        for (idx, layer) in layers.iter().enumerate() {
             if !layer.is_visible {
                 continue;
             }
@@ -1986,16 +2317,36 @@ fn composite_tile_layer(
             if lo <= 0.0 {
                 continue;
             }
+            let clip_mask = if layer.is_clipped {
+                // Find base within the borrowed slice.
+                let mut j = idx;
+                while j > 0 && layers[j].is_clipped {
+                    j -= 1;
+                }
+                if layers[j].is_clipped {
+                    continue;
+                }
+                let base = layers[j];
+                if !base.is_visible {
+                    continue;
+                }
+                base_pixel_alpha(base, px_x, py) * base.opacity.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if clip_mask <= 0.0 {
+                continue;
+            }
             if layer.is_background {
                 let [r, g, b, a] = argb_to_rgba(layer.solid_color);
-                let sa = a as f32 / 255.0 * lo;
+                let sa = a as f32 / 255.0 * lo * clip_mask;
                 if sa <= 0.0 {
                     continue;
                 }
                 let src = [
-                    r as f32 / 255.0 * sa,
-                    g as f32 / 255.0 * sa,
-                    b as f32 / 255.0 * sa,
+                    r as f32 / 255.0 * lo * clip_mask,
+                    g as f32 / 255.0 * lo * clip_mask,
+                    b as f32 / 255.0 * lo * clip_mask,
                     sa,
                 ];
                 source_over_blend(&mut acc, layer.blend_mode, src);
@@ -2011,11 +2362,11 @@ fn composite_tile_layer(
             if content_ids.contains(&layer.id) {
                 has_content = true;
             }
-            let sa = a8 as f32 / 255.0 * lo;
+            let sa = a8 as f32 / 255.0 * lo * clip_mask;
             let src = [
-                arc.pixels[off] as f32 / 255.0 * lo,
-                arc.pixels[off + 1] as f32 / 255.0 * lo,
-                arc.pixels[off + 2] as f32 / 255.0 * lo,
+                arc.pixels[off] as f32 / 255.0 * lo * clip_mask,
+                arc.pixels[off + 1] as f32 / 255.0 * lo * clip_mask,
+                arc.pixels[off + 2] as f32 / 255.0 * lo * clip_mask,
                 sa,
             ];
             source_over_blend(&mut acc, layer.blend_mode, src);
@@ -2592,6 +2943,69 @@ fn stamp_v07_dab(
                             p[2] = (cb8 as f32 * a + base[2] as f32 * inv + 0.5).min(255.0) as u8;
                             p[3] = (255.0 * a + base[3] as f32 * inv + 0.5).min(255.0) as u8;
                         }
+                    }
+                }
+            }
+            // FR-1001: independent impasto height channel, lazily allocated
+            // only for impasto brushes (oil/pastel impasto + palette knife).
+            if stroke.impasto_depth > 0.0 && !is_eraser {
+                let depth = stroke.impasto_depth
+                    * flow
+                    * op_m
+                    * (0.35 + 0.65 * dab.pressure.clamp(0.0, 1.0))
+                    * 0.5;
+                let flatten = stroke.impasto_flatten;
+                let mut snapped = false;
+                for py in py0..py1 {
+                    let dy = py as f32 + 0.5 - dab.y;
+                    let dy2 = dy * dy;
+                    if dy2 >= outer2 {
+                        continue;
+                    }
+                    for px in px0..px1 {
+                        let dx = px as f32 + 0.5 - dab.x;
+                        let d2 = dx * dx + dy2;
+                        if d2 >= outer2 {
+                            continue;
+                        }
+                        let u = dx * cos_a + dy * sin_a;
+                        let v = -dx * sin_a + dy * cos_a;
+                        let nx = u / rx;
+                        let ny = v / ry;
+                        let r2 = nx * nx + ny * ny;
+                        if r2 >= 1.0 {
+                            continue;
+                        }
+                        let coverage = dab_local_alpha_with(tex_slice, dab.texture_id, nx, ny);
+                        if coverage <= 0.0 {
+                            continue;
+                        }
+                        let cov_eff = (coverage * flow * op_m).clamp(0.0, 1.0);
+                        if cov_eff <= 0.001 {
+                            continue;
+                        }
+                        if !snapped {
+                            if !stroke.impasto_before.contains_key(&coord) {
+                                let prev = layer.impasto_tiles.get(&coord).cloned();
+                                stroke.impasto_before.insert(coord, prev);
+                                stroke.impasto_touched.push(coord);
+                            }
+                            snapped = true;
+                        }
+                        let lx = (px - ox) as usize;
+                        let ly = (py - oy) as usize;
+                        let height_tile = layer.get_impasto_mut(coord);
+                        apply_height_dab_pixel(
+                            height_tile,
+                            lx,
+                            ly,
+                            nx,
+                            ny,
+                            cov_eff,
+                            depth,
+                            flatten,
+                            dab.rotation_rad,
+                        );
                     }
                 }
             }

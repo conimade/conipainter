@@ -131,7 +131,9 @@ impl ProjectFileV1 {
                 opacity: lf.opacity.clamp(0.0, 1.0),
                 solid_color: lf.solid_color,
                 is_background: lf.is_background,
+                is_clipped: false,
                 tiles,
+                impasto_tiles: std::collections::HashMap::new(),
             });
         }
         if !layers[0].is_background {

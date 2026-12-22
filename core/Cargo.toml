@@ -1,8 +1,8 @@
 [package]
 name = "conipainter_core"
-version = "0.9.0"
+version = "1.0.0"
 edition = "2021"
-description = "ConiPainter v0.9 Rust core engine (tile COW, 35-brush Studio, real watercolor diffusion physics, stroke generator, GPU instancing, paper grain system, EGL/GLES renderer, JNI bridge)"
+description = "ConiPainter v1.0 Rust core engine (tile COW, impasto height/lighting channel, PSD clipping masks, 250-step disk-spill undo, 50-layer 4K projects, 35-brush Studio, real watercolor, paper grain, EGL/GLES renderer, JNI bridge)"
 publish = false
 
 [lib]
@@ -22,7 +22,7 @@ log = "0.4"
 
 [dependencies]
 glam = "0.29"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 bincode = "1.3"
 lz4_flex = "0.11"

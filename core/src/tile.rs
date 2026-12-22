@@ -39,13 +39,19 @@ impl fmt::Display for TileCoord {
 
 /// Single tile payload. Implements Clone so Arc::make_mut performs copy-on-write
 /// whenever the tile is still referenced by an undo/redo snapshot.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct TileData {
     /// Heap-allocated premultiplied RGBA8888 buffer, row-major from top-left.
     pub pixels: Box<[u8]>,
     /// GPU texture cache id. Never shared across COW clones.
+    #[serde(skip, default)]
     pub gl_texture_id: u32,
+    #[serde(skip, default = "default_dirty")]
     pub is_dirty_gpu: bool,
+}
+
+fn default_dirty() -> bool {
+    true
 }
 
 impl Clone for TileData {

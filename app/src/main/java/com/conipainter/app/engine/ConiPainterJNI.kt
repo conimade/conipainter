@@ -244,4 +244,16 @@ object ConiPainterJNI {
 
     /** FR-901: select one of the 5 Real Watercolor brush presets (0..4). */
     @JvmStatic external fun nativeSelectWatercolorBrush(brushIndex: Int): Boolean
+
+    // ---------------------------------------------------------------- v1.0 impasto / clipping / disk-spill undo
+    @JvmStatic external fun nativeSetImpastoGlobalSettings(
+        enabled: Boolean,
+        depthScale: Float,
+        glossiness: Float,
+        azimuthDeg: Float,
+        elevationDeg: Float
+    ): Boolean
+    @JvmStatic external fun nativeSetLayerClipped(layerId: Int, clipped: Boolean): Boolean
+    @JvmStatic external fun nativeGetUndoRedoHistoryCount(): IntArray
+
 }

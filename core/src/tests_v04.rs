@@ -268,20 +268,20 @@ fn alpha_lock_brush_flood_fill_and_eraser() {
 #[test]
 fn thirty_draw_layer_limit_and_duplicate_error() {
     let mut doc = Document::new(64, 64, PAPER_WHITE);
-    assert_eq!(MAX_DRAW_LAYERS, 30);
+    assert_eq!(MAX_DRAW_LAYERS, 50);
     for _ in 1..MAX_DRAW_LAYERS {
         assert!(doc.add_layer().is_some());
     }
-    assert_eq!(doc.draw_layer_count(), 30);
+    assert_eq!(doc.draw_layer_count(), 50);
     assert!(doc.add_layer().is_none());
     let id = doc.layers[1].id;
     let err = doc.duplicate_layer(id).unwrap_err();
-    assert_eq!(err, "已达当前版本 30 层上限");
+    assert_eq!(err, "已达当前版本 50 层上限");
     // Deleting one frees a slot for duplicate again.
     let last = doc.layers.last().unwrap().id;
     assert!(doc.delete_layer(last));
     assert!(doc.duplicate_layer(id).is_ok());
-    assert_eq!(doc.draw_layer_count(), 30);
+    assert_eq!(doc.draw_layer_count(), 50);
 }
 
 #[test]

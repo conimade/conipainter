@@ -22,7 +22,11 @@ data class LayerUi(
     /** v0.9 FR-903: dedicated watercolor layer marker. */
     val isWatercolor: Boolean = false,
     /** v0.9 FR-903: true while the layer still has active wet fluid tiles (💧湿润中). */
-    val isWet: Boolean = false
+    val isWet: Boolean = false,
+    /** v1.0 FR-1002: clipped to the base layer below (PSD clipping mask). */
+    val isClipped: Boolean = false,
+    /** v1.0 FR-1001: number of allocated impasto height tiles. */
+    val impastoTileCount: Int = 0
 )
 
 data class UiMessage(val seq: Long, val text: String)
@@ -72,7 +76,7 @@ data class UiState(
     val savedSeq: Long = 0,
     val lastSaveOk: Boolean = true,
     val messages: List<UiMessage> = emptyList(),
-    val maxDrawLayers: Int = 30,
+    val maxDrawLayers: Int = 50,
     val drawLayerCount: Int = 1,
     // v0.5 stylus & tablet
     val pressureP1X: Float = 1f / 3f,
@@ -122,6 +126,13 @@ data class UiState(
     val anyWetLayer: Boolean = false,
     val needsWatercolorLayer: Boolean = false,
     val activeWetTileCount: Int = 0,
+    // v1.0 FR-1001 impasto lighting console + FR-1003 spill diagnostics
+    val impastoEnabled: Boolean = true,
+    val impastoDepthScale: Float = 1f,
+    val impastoGlossiness: Float = 0.45f,
+    val impastoLightAzimuthDeg: Float = 135f,
+    val impastoLightElevationDeg: Float = 55f,
+    val impastoUndoSpillEnabled: Boolean = false,
     val loaded: Boolean = false
 )
 
@@ -352,7 +363,9 @@ class EngineController {
                     alphaLocked = l.optBoolean("alphaLocked", false),
                     contentRevision = l.optLong("contentRevision", 0L),
                     isWatercolor = l.optBoolean("isWatercolor", false),
-                    isWet = l.optBoolean("isWet", false)
+                    isWet = l.optBoolean("isWet", false),
+                    isClipped = l.optBoolean("isClipped", false),
+                    impastoTileCount = l.optInt("impastoTileCount", 0)
                 )
             )
         }
@@ -443,7 +456,7 @@ class EngineController {
             savedSeq = o.optLong("savedSeq", 0),
             lastSaveOk = o.optBoolean("lastSaveOk", true),
             messages = messages,
-            maxDrawLayers = o.optInt("maxDrawLayers", 30),
+            maxDrawLayers = o.optInt("maxDrawLayers", 50),
             drawLayerCount = o.optInt("drawLayerCount", 1),
             pressureP1X = o.optDouble("pressureP1X", 1.0 / 3.0).toFloat(),
             pressureP1Y = o.optDouble("pressureP1Y", 1.0 / 3.0).toFloat(),
@@ -489,6 +502,12 @@ class EngineController {
             anyWetLayer = o.optBoolean("anyWetLayer", false),
             needsWatercolorLayer = o.optBoolean("needsWatercolorLayer", false),
             activeWetTileCount = o.optInt("activeWetTileCount", 0),
+            impastoEnabled = o.optBoolean("impastoEnabled", true),
+            impastoDepthScale = o.optDouble("impastoDepthScale", 1.0).toFloat(),
+            impastoGlossiness = o.optDouble("impastoGlossiness", 0.45).toFloat(),
+            impastoLightAzimuthDeg = o.optDouble("impastoLightAzimuthDeg", 135.0).toFloat(),
+            impastoLightElevationDeg = o.optDouble("impastoLightElevationDeg", 55.0).toFloat(),
+            impastoUndoSpillEnabled = o.optBoolean("impastoUndoSpillEnabled", false),
             loaded = true
         )
     }
@@ -844,6 +863,62 @@ class EngineController {
         }
         refresh()
         return ok
+    }
+
+    /** FR-1002: toggles PSD clipping mask mode for a layer. */
+    fun setLayerClipped(id: Int, clipped: Boolean): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeSetLayerClipped(id, clipped)
+        } catch (_: Throwable) {
+            false
+        }
+        refresh()
+        return ok
+    }
+
+    // ------------------------------------------------------------ v1.0 impasto lighting console
+
+    /** FR-1001: live virtual light / depth / gloss update while dragging. */
+    fun setImpastoGlobalSettingsLive(
+        enabled: Boolean,
+        depthScale: Float,
+        glossiness: Float,
+        azimuthDeg: Float,
+        elevationDeg: Float
+    ) {
+        try {
+            ConiPainterJNI.nativeSetImpastoGlobalSettings(
+                enabled,
+                depthScale.coerceIn(0f, 2f),
+                glossiness.coerceIn(0.05f, 1f),
+                ((azimuthDeg % 360f) + 360f) % 360f,
+                elevationDeg.coerceIn(15f, 85f)
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun setImpastoGlobalSettings(
+        enabled: Boolean,
+        depthScale: Float,
+        glossiness: Float,
+        azimuthDeg: Float,
+        elevationDeg: Float
+    ): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeSetImpastoGlobalSettings(enabled, depthScale, glossiness, azimuthDeg, elevationDeg)
+        } catch (_: Throwable) {
+            false
+        }
+        refresh()
+        return ok
+    }
+
+    /** FR-1003: [undo depth, redo depth] from the native history. */
+    fun getUndoRedoHistoryCount(): IntArray = try {
+        ConiPainterJNI.nativeGetUndoRedoHistoryCount()
+    } catch (_: Throwable) {
+        intArrayOf(0, 0)
     }
 
     /** Indices are bottom -> top document indices (background is 0). */

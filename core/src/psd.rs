@@ -572,7 +572,9 @@ fn layer_from_straight_rgba(
         opacity: opacity.clamp(0.0, 1.0),
         solid_color: 0,
         is_background: false,
+        is_clipped: false,
         tiles,
+        impasto_tiles: HashMap::new(),
     }
 }
 

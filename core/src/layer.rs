@@ -1,3 +1,4 @@
+use crate::impasto::ImpastoHeightTile;
 use crate::tile::{TileCoord, TileData};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -83,7 +84,7 @@ impl BlendMode {
 
 /// Single layer. Regular paint layers own a sparse tile table; the paper
 /// background layer stores only a solid ARGB color and never allocates tiles.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layer {
     pub id: u32,
     pub name: String,
@@ -96,9 +97,17 @@ pub struct Layer {
     pub opacity: f32,       // 0.0 ~ 1.0
     pub solid_color: u32,   // 0xAARRGGBB, used by background layer
     pub is_background: bool,
+    /// FR-1002 clipping mask: clips to the alpha of the nearest non-clipped
+    /// base layer below it.
+    #[serde(default)]
+    pub is_clipped: bool,
     /// Sparse tile table: untouched regions allocate nothing; Arc enables
-    /// zero-copy snapshots for the 20-step undo history.
+    /// zero-copy snapshots for the undo history.
     pub tiles: HashMap<TileCoord, Arc<TileData>>,
+    /// FR-1001 independent impasto height channel, allocated lazily only
+    /// when an impasto brush touches the tile.
+    #[serde(default)]
+    pub impasto_tiles: HashMap<TileCoord, Arc<ImpastoHeightTile>>,
 }
 
 impl Layer {
@@ -113,7 +122,9 @@ impl Layer {
             opacity: 1.0,
             solid_color,
             is_background: true,
+            is_clipped: false,
             tiles: HashMap::new(),
+            impasto_tiles: HashMap::new(),
         }
     }
 
@@ -128,7 +139,9 @@ impl Layer {
             opacity: 1.0,
             solid_color: 0,
             is_background: false,
+            is_clipped: false,
             tiles: HashMap::new(),
+            impasto_tiles: HashMap::new(),
         }
     }
 
@@ -145,8 +158,21 @@ impl Layer {
             opacity: self.opacity,
             solid_color: self.solid_color,
             is_background: false,
+            is_clipped: self.is_clipped,
             tiles: self.tiles.clone(),
+            impasto_tiles: self.impasto_tiles.clone(),
         }
+    }
+
+    /// Mutable impasto height tile access; lazily allocates on first touch.
+    pub fn get_impasto_mut(&mut self, coord: TileCoord) -> &mut ImpastoHeightTile {
+        let arc = self
+            .impasto_tiles
+            .entry(coord)
+            .or_insert_with(|| Arc::new(ImpastoHeightTile::new_zeroed()));
+        let tile = Arc::make_mut(arc);
+        tile.is_dirty_gpu = true;
+        tile
     }
 
     /// Mutable access to a tile's pixels. If the tile is still shared with a
