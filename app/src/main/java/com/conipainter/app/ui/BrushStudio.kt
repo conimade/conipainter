@@ -414,7 +414,6 @@ fun BrushLibraryV07Panel(
                     }
                 }
 
-                Box(Modifier.fillMaxWidth().height(1.dp))
                 // right waveform cards
                 Column(
                     Modifier

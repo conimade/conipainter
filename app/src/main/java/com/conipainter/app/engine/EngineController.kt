@@ -853,7 +853,7 @@ class EngineController {
     fun refreshBrushLibrary() {
         try {
             ConiPainterJNI.nativeGetAllBrushesJson()?.let { json ->
-                if (json.length > 2) {
+                if (json.isNotBlank()) {
                     val arr = JSONArray(json)
                     val items = ArrayList<BrushItemUi>(arr.length())
                     for (i in 0 until arr.length()) {
@@ -879,7 +879,7 @@ class EngineController {
         }
         try {
             ConiPainterJNI.nativeGetBrushGroupsJson()?.let { json ->
-                if (json.length > 2) {
+                if (json.isNotBlank()) {
                     val arr = JSONArray(json)
                     val groups = ArrayList<BrushGroupUi>(arr.length())
                     for (i in 0 until arr.length()) {
