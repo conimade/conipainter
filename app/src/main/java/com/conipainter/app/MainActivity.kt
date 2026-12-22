@@ -1,5 +1,7 @@
 package com.conipainter.app
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import android.view.KeyEvent as AndroidKeyEvent
 import android.widget.Toast
@@ -65,6 +67,7 @@ import com.conipainter.app.engine.EngineController
 import com.conipainter.app.engine.ProjectStore
 import com.conipainter.app.ui.ActiveSlider
 import com.conipainter.app.ui.BrushPreviewRing
+import com.conipainter.app.ui.BrushStudioHost
 import com.conipainter.app.ui.ColorDropOverlay
 import com.conipainter.app.ui.CompactPainterScreen
 import com.conipainter.app.ui.ConiPainterTheme
@@ -85,6 +88,9 @@ import kotlinx.coroutines.withContext
 class MainActivity : ComponentActivity() {
     private lateinit var controller: EngineController
     internal var engineReady = false
+    /** v0.7 FR-704: copied cache path of a .conibrush package launched via Intent. */
+    internal var pendingBrushPackPath by mutableStateOf<String?>(null)
+        private set
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -100,6 +106,7 @@ class MainActivity : ComponentActivity() {
 
         controller = EngineController()
         ConiPainterJNI.nativeSetStorageDir(filesDir.absolutePath)
+        handleBrushPackIntent(intent)
 
         // FR-201 crash recovery: if the process died while a canvas was open,
         // reopen that project directly instead of landing on the gallery.
@@ -120,6 +127,43 @@ class MainActivity : ComponentActivity() {
             ConiPainterTheme {
                 ConiPainterApp(controller, restoredPath)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleBrushPackIntent(intent)
+    }
+
+    fun consumePendingBrushPack() {
+        pendingBrushPackPath = null
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleBrushPackIntent(intent: Intent?) {
+        intent ?: return
+        val action = intent.action ?: return
+        val uri: Uri = when (action) {
+            Intent.ACTION_VIEW, Intent.ACTION_OPEN_DOCUMENT -> intent.data
+            Intent.ACTION_SEND -> intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            else -> null
+        } ?: return
+        val mime = intent.type ?: ""
+        val name = (uri.lastPathSegment ?: "").lowercase()
+        if (action == Intent.ACTION_SEND &&
+            mime != "application/x-conibrush" &&
+            mime != "application/octet-stream" &&
+            !name.endsWith(".conibrush")
+        ) return
+        try {
+            val dir = java.io.File(cacheDir, "brushes").apply { mkdirs() }
+            val out = java.io.File(dir, "incoming_" + System.currentTimeMillis() + ".conibrush")
+            contentResolver.openInputStream(uri)?.use { input ->
+                out.outputStream().use { output -> input.copyTo(output) }
+            } ?: return
+            pendingBrushPackPath = out.absolutePath
+        } catch (_: Throwable) {
         }
     }
 
@@ -171,6 +215,23 @@ fun ConiPainterApp(controller: EngineController, restoredPath: String?) {
     var canvasPath by remember { mutableStateOf(restoredPath) }
     var galleryVersion by remember { mutableIntStateOf(0) }
     var busyText by remember { mutableStateOf<String?>(null) }
+
+    // v0.7 FR-704: install a brush pack opened/shared into the app. Works even
+    // when no canvas is open yet (native falls back to the on-disk library).
+    val pendingBrushPack = activity?.pendingBrushPackPath
+    LaunchedEffect(pendingBrushPack) {
+        if (pendingBrushPack != null) {
+            activity?.consumePendingBrushPack()
+            val count = withContext(Dispatchers.IO) { controller.importBrushPack(pendingBrushPack) }
+            controller.refreshBrushLibrary()
+            controller.refresh()
+            if (count > 0) {
+                Toast.makeText(context, "已导入 " + count + " 款笔刷", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "笔刷包损坏或版本不兼容，未修改笔刷库", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
 
     fun openProject(path: String) {
         if (busyText != null) return
@@ -463,6 +524,9 @@ private fun CanvasRoute(
                     onBackToGallery = onBackToGallery
                 )
             }
+
+            // v0.7 FR-702 Brush Studio (full-screen on phone, dialog on tablet).
+            BrushStudioHost(controller, ui, compact)
 
             // FR-203 rotation degree capsule / FR-204 undo-redo toast.
             GestureCapsule(

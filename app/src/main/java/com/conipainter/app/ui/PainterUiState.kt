@@ -85,6 +85,19 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
     var layerFloating by mutableStateOf(false)
     var layerFloatX by mutableFloatStateOf(0f)
     var layerFloatY by mutableFloatStateOf(0f)
+    /** v0.7 FR-702: Brush Studio full-screen (compact) / dialog (tablet). */
+    var brushStudioOpen by mutableStateOf(false)
+    var brushStudioUuid by mutableStateOf<String?>(null)
+
+    fun openBrushStudio(uuid: String) {
+        brushStudioUuid = uuid
+        brushStudioOpen = true
+        brushPanelOpen = false
+        paperPanelOpen = false
+        layerPanelOpen = false
+        stabilizerPanelOpen = false
+    }
+
     /** v0.6 FR-602: paper console drawer (compact) / side panel or floating window (tablet). */
     var paperPanelOpen by mutableStateOf(false)
     var paperFloating by mutableStateOf(false)
@@ -98,6 +111,8 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
             colorFloating = false
             stylusSettingsOpen = false
             paperPanelOpen = false
+            brushPanelOpen = false
+            brushStudioOpen = false
         }
     }
 

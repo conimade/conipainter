@@ -164,4 +164,28 @@ object ConiPainterJNI {
 
     /** FR-602: 120dp live light/medium/heavy pressure macro preview. */
     @JvmStatic external fun nativeRenderPaperPreview(widthPx: Int, heightPx: Int): IntArray?
+
+    // ---------------------------------------------------------- v0.7 Brush Studio & .conibrush
+
+    @JvmStatic external fun nativeSelectBrush(brushUuid: String): Boolean
+    @JvmStatic external fun nativeGetSelectedBrushUuid(): String?
+    @JvmStatic external fun nativeGetAllBrushesJson(): String?
+    @JvmStatic external fun nativeGetBrushGroupsJson(): String?
+    @JvmStatic external fun nativeGetBrushDescriptorJson(brushUuid: String): String?
+    @JvmStatic external fun nativeUpdateBrushDescriptorJson(brushUuid: String, jsonPayload: String): Boolean
+    @JvmStatic external fun nativeDuplicateBrush(brushUuid: String): String?
+    @JvmStatic external fun nativeResetBuiltInBrush(brushUuid: String): Boolean
+    @JvmStatic external fun nativeDeleteCustomBrush(brushUuid: String): Boolean
+    @JvmStatic external fun nativeImportCustomDabShape(brushUuid: String, imagePath: String): Boolean
+    @JvmStatic external fun nativeImportCustomDabShapeWithInvert(
+        brushUuid: String,
+        imagePath: String,
+        invert: Boolean
+    ): Boolean
+    @JvmStatic external fun nativeExportBrushPack(brushUuids: Array<String>, outputPath: String): Boolean
+    @JvmStatic external fun nativeImportBrushPack(filePath: String): Int
+    @JvmStatic external fun nativeCreateBrushGroup(name: String): String?
+    @JvmStatic external fun nativeRenameBrushGroup(groupId: String, name: String): Boolean
+    @JvmStatic external fun nativeDeleteBrushGroup(groupId: String): Boolean
+    @JvmStatic external fun nativeAssignBrushGroup(brushUuid: String, groupId: String): Boolean
 }

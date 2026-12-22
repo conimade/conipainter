@@ -2,16 +2,19 @@
 
 ConiPainter 是一款面向 Android 平板与手机的手绘/绘画应用：底层为高性能 **Rust 核心引擎**（稀疏瓦片存储、EGL/OpenGL ES 3.2 渲染、JNI 桥接），上层为 **Jetpack Compose** 原生界面，支持手机底部抽屉与平板常驻右侧面板两套布局。
 
-当前版本：**v0.6.0**（versionCode 6）。完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v0.7.0**（versionCode 7）。完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ---
 
 ## 功能特性
 
 ### 绘制与画笔
-- 画笔（含喷枪等 8 种预设）、橡皮、油漆桶填充、吸管取色与 **ColorDrop** 拖拽倒色。
-- 8 种内置参数化笔刷预设：圆头硬毛笔、2B 铅笔、针管 G 笔（勾线）、软边喷枪、平头马克笔、水彩渲染笔、硬边橡皮、软边橡皮；支持尺寸、不透明度、笔刷参数记忆与重置。
-- 笔刷/橡皮擦光栅化采用预乘 RGBA，支持压感、硬度、流量、湿边、颗粒、重叠加深与 DstOut 擦除。
+- 画笔（含喷枪等 8 种预设）、橡皮、油漆桶填充、吸管取色与 **ColorDrop** 拖拽倒色；同时兼容旧版 8 预设与 v0.7 笔刷库。
+- **v0.7 笔刷库（FR-701）**：35 款内置笔刷（8 大分类：素描、水墨、水彩、油画、粉彩、喷枪、特效、橡皮），波形缩略图卡片、复制、自定义分组与长按拖拽移动、分组导出；内置笔刷可编辑（橙色修改标记）、不可删除、可重置。
+- **v0.7 笔刷工坊（FR-702/703）**：六维参数（笔尖/路径/动态/纸纹/湿边/色彩）、顶部实时压感/速度/倾斜试画板、自定义相册/画布笔尖导入与一键反相、256² 单通道纹理、起收笔渐尖。
+- **v0.7 笔刷包（FR-704）**：`.conibrush` 自包含 LZ4 + CRC32 压缩包，支持单支/分组导出、系统分享面板与 Intent 打开导入；损坏文件安全拒绝。
+- **v0.7 GPU 实例化**：`InstancedDabBatcher` 单 DrawCall 渲染预测笔画（每实例 36 字节，上限 1500 dabs），橡皮自动切换 DstOut 混合。
+- 笔刷/橡皮擦光栅化采用预乘 RGBA，支持压感、硬度、流量、湿边、颗粒（高度裁剪/正片叠底）、重叠加深与 DstOut 擦除。
 - 防抖稳定器（虚拟弹簧 + EMA），带实时波形预览。
 - 跨瓦片扫描线油漆桶：0–100% 容差、全部图层参考采样、3×3 抗锯齿边缘、瓦片快速路径。
 
@@ -62,6 +65,7 @@ conipainter/
 │   │   ├── blend.rs      # 13 种混合模式 CPU 参考实现
 │   │   ├── brush.rs      # 笔刷光栅化与工具定义
 │   │   ├── brush_preset.rs
+│   │   ├── brush_studio.rs # v0.7 35 笔刷/六维描述符/笔刷库/.conibrush
 │   │   ├── document.rs   # 文档模型、图层/混合/合并/缩略图、合成
 │   │   ├── engine.rs     # 引擎线程与命令队列、UI 状态快照
 │   │   ├── flood_fill.rs # 扫描线填充与容差/全层采样
@@ -82,7 +86,7 @@ conipainter/
 │   └── src/main/java/com/conipainter/app/
 │       ├── MainActivity.kt
 │       ├── engine/       # JNI 封装、EngineController、ProjectStore、GalleryExport
-│       └── ui/           # 手机 CompactScreen、平板 TabletScreen、Controls、ColorPicker 等
+│       └── ui/           # 手机 CompactScreen、平板 TabletScreen、BrushStudio、Controls 等
 ├── scripts/build-rust.ps1 # 使用 NDK 交叉编译 Rust 核心并复制到 jniLibs
 ├── docs/                 # 架构与工程格式补充文档
 ├── CHANGELOG.md
@@ -124,7 +128,7 @@ Rust 单元/集成测试不依赖 Android 设备（渲染器/JNI 仅在 Android 
 cargo test --manifest-path core/Cargo.toml
 ```
 
-测试覆盖：瓦片 COW 与撤销重做、笔刷预设/防抖/视口、油漆桶、PSD 导入导出、旧版工程迁移与原子写入、v0.4 的 13 种混合模式误差 ≤±1 校验、Alpha 锁定、30 层限制、复制/合并/排序/清空、缩略图裁剪居中、v0.5 手写笔预测/压感/掌托/设置、v0.6 的 15 款无缝纸纹、物理纸纹阈值、自定义纸纹导入与性能、`.coniproj` v1/v2/v3 兼容与读写。
+测试覆盖：瓦片 COW 与撤销重做、笔刷预设/防抖/视口、油漆桶、PSD 导入导出、旧版工程迁移与原子写入、v0.4 的 13 种混合模式误差 ≤±1 校验、Alpha 锁定、30 层限制、复制/合并/排序/清空、缩略图裁剪居中、v0.5 手写笔预测/压感/掌托/设置、v0.6 的 15 款无缝纸纹、物理纸纹阈值、自定义纸纹导入与性能、`.coniproj` v1/v2/v3 兼容与读写、v0.7 的 35 笔刷配置/确定性/纸纹模式/自定义笔尖/`.conibrush` 往返与损坏隔离/100 笔刷加载性能。
 
 ---
 

@@ -1,6 +1,6 @@
 # 工程文件格式与兼容性
 
-ConiPainter 涉及四种磁盘格式：旧版 v0.1 `CONI` 工程、`.coniproj` v1（v0.2/v0.3）、v2（v0.4/v0.5）与 v3（v0.6+）。所有写入均采用原子写入流程，读取路径均为只读，不会修改或删除旧文件。
+ConiPainter 涉及以下磁盘格式：旧版 v0.1 `CONI` 工程、`.coniproj` v1（v0.2/v0.3）、v2（v0.4/v0.5）、v3（v0.6+）、独立笔刷库 `brush_library.json` 与 `.conibrush` 笔刷包（v0.7）。所有写入均采用原子写入流程，读取路径均为只读，不会修改或删除旧文件。
 
 ## 1. `.coniproj` v3（当前写入格式）
 
@@ -68,3 +68,22 @@ v0.1 使用 `CONI` magic（`core/src/project.rs`）与旧 `ProjectFileV1` 编码
 
 - 不修改 `ProjectMetaV1`/`LayerMetaV1` 与 v1 字节布局；新增字段只追加到当前版本结构体，并通过 serde 默认值/转换函数保证旧文件可读。
 - 不提高 `MIN_READ_VERSION` 以丢弃旧版本；若未来需要新格式，必须保留旧版本读取路径或提供显式无损迁移。
+
+
+## 6. v0.7 笔刷库与 `.conibrush` 笔刷包
+
+- 笔刷库独立存储于应用存储目录的 `brush_library.json`（schema 版本、内置笔刷覆盖项、自定义笔刷、自定义分组、分组归属、当前选中 UUID、下一个纹理 ID、自定义笔尖映射），写入遵循 `.tmp` → `fsync` → 原子重命名；旧 `brush_presets.json` 与 `.coniproj` v3 格式保持不变。若该文件缺失或损坏，内存回退到 35 款内置笔刷且不覆盖原文件，直到用户下次显式保存前先备份为 `.bak`。
+- 自定义 256×256 单通道笔尖纹理存放于 `brushes/textures/<texture_id>.png`，自定义纹理 ID 从 1000 开始；内置纹理 ID 为 0（程序化圆形）与 101–104、201–202、301–304、401–405、501–505、601–603、701–704。
+- `.conibrush` 笔刷包为自包含格式：
+
+| 区段 | 内容 |
+| --- | --- |
+| 头部 `[0..8)` | magic `CONIBRSH`（8 字节） |
+| `u16` | 版本号（当前为 1） |
+| `u16` | 标志位（保留，0） |
+| `u32` | 笔刷数量 |
+| `u32` | 压缩 payload 字节长度 |
+| `u32` | 未压缩 bincode payload 的 CRC32 |
+| 接下来 | `lz4_flex::compress_prepend_size` 压缩的 bincode payload：`Vec<BrushDescriptor>`、128×128 波形 PNG 缩略图、去重的 256×256 单通道自定义笔尖纹理表 |
+
+导入时先在内存完成头部、CRC32 与反序列化校验，失败不修改笔刷库；校验通过后才原子写入库文件与纹理文件。

@@ -64,3 +64,12 @@
 - `CompactPainterScreen`（宽度 < 600dp）使用底部图层抽屉；`TabletPainterScreen` 使用常驻右侧 280dp 图层面板。
 - `Controls.kt` 包含 `LayerPanel`：缩略图、混合模式下拉、拖拽排序、快捷胶囊、双指 Alpha 锁手势、选中层不透明度滑块与背景纸层底色行。
 - `PainterSurfaceView` 承载 EGL Surface 与触摸事件；`Magnifier`、`ColorPicker`、`StabilizerPreview`、`GalleryScreen` 等为独立 Compose 组件。
+
+
+## v0.7 笔刷系统与 GPU 实例化
+
+- `brush_studio.rs`：35 款内置 `BrushDescriptor`（8 大分类）、`DynamicMapping` 五维映射、Xoshiro256++ 确定性 `V07StrokeGenerator`、程序化/自定义 256² 单通道笔尖纹理注册表、128×128 波形 PNG 缩略图缓存（并行预热）、`BrushLibrary` 原子持久化与 `.conibrush` LZ4+CRC32 笔刷包编解码。
+- `document.rs`：v0.7 笔画走独立 `begin_stroke_v07` / `stamp_v07_dab` 路径（旋转椭圆笔尖、纹理采样、湿边、纸纹模式 0 高度裁剪/1 正片叠底、色彩抖动、橡皮 DstOut、Alpha 锁定与撤销瓦片），与旧版 8 预设共享同一文档/历史模型。
+- `engine.rs`：新增 v0.7 `EngineCmd`、`brush_library.json` 生命周期与防抖原子保存、`v07Active`/`activeBrushUuid`/`brushLibraryVersion` 状态字段。
+- `renderer.rs`：`InstancedDabBatcher` 以单次 `glDrawArraysInstanced` 绘制预测笔画（每实例 36 字节，单帧上限 1500 dabs），仅渲染临时预测层，不写入瓦片或撤销历史。
+- Android：`BrushStudio.kt` 提供笔刷库（分类导航 + 波形卡片 + 分组拖拽 + `.conibrush` 分享/导入）与笔刷工坊（六维页签、实时试画板、手机全屏/平板对话框）。

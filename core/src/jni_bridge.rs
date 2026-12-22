@@ -3,7 +3,7 @@
 //! serialization all live on the Rust engine threads.
 
 use crate::engine::{self, EngineCmd};
-use jni::objects::{JFloatArray, JObject, JString};
+use jni::objects::{JFloatArray, JObject, JObjectArray, JString};
 use jni::sys::{
     jboolean, jbyteArray, jfloat, jfloatArray, jint, jintArray, jlong, jstring, JNI_FALSE,
     JNI_TRUE,
@@ -1098,6 +1098,325 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeRend
     })
     .unwrap_or_default();
     int_array_or_null(&env, &pixels)
+}
+
+// ---------------------------------------------------------------- v0.7 Brush Studio JNI
+
+fn read_string_array(env: &mut JNIEnv, arr: &JObjectArray) -> Vec<String> {
+    let len = env.get_array_length(arr).unwrap_or(0).max(0) as usize;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        if let Ok(obj) = env.get_object_array_element(arr, i as i32) {
+            let js = JString::from(obj);
+            if let Ok(s) = env.get_string(&js) {
+                out.push(s.into());
+            };
+        }
+    }
+    out
+}
+
+/// FR-701: activate a brush from the v0.7 library.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSelectBrush(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuid: JString,
+) -> jboolean {
+    let Some(uuid) = path_from_jstring(&mut env, &brush_uuid) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::SelectBrushByUuid { uuid, reply })
+            .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeGetSelectedBrushUuid(
+    env: JNIEnv,
+    _this: JObject,
+) -> jstring {
+    let uuid = engine::send_sync(|reply| EngineCmd::GetSelectedBrushUuid { reply })
+        .unwrap_or_default();
+    jstring_or_null(&env, Some(uuid))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeGetAllBrushesJson(
+    env: JNIEnv,
+    _this: JObject,
+) -> jstring {
+    let json = engine::send_sync(|reply| EngineCmd::QueryAllBrushesJson { reply })
+        .unwrap_or_else(|| "[]".to_string());
+    jstring_or_null(&env, Some(json))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeGetBrushGroupsJson(
+    env: JNIEnv,
+    _this: JObject,
+) -> jstring {
+    let json = engine::send_sync(|reply| EngineCmd::QueryBrushGroupsJson { reply })
+        .unwrap_or_else(|| "[]".to_string());
+    jstring_or_null(&env, Some(json))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeGetBrushDescriptorJson(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuid: JString,
+) -> jstring {
+    let Some(uuid) = path_from_jstring(&mut env, &brush_uuid) else {
+        return jstring_or_null(&env, None);
+    };
+    let json = engine::send_sync(|reply| EngineCmd::QueryBrushDescriptorJson { uuid, reply })
+        .unwrap_or_default();
+    if json.is_empty() {
+        jstring_or_null(&env, None)
+    } else {
+        jstring_or_null(&env, Some(json))
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeUpdateBrushDescriptorJson(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuid: JString,
+    json_payload: JString,
+) -> jboolean {
+    let (Some(uuid), Some(json)) = (
+        path_from_jstring(&mut env, &brush_uuid),
+        path_from_jstring(&mut env, &json_payload),
+    ) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::UpdateBrushDescriptorJson { uuid, json, reply })
+            .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeDuplicateBrush(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuid: JString,
+) -> jstring {
+    let Some(uuid) = path_from_jstring(&mut env, &brush_uuid) else {
+        return jstring_or_null(&env, None);
+    };
+    let new_uuid = engine::send_sync(|reply| EngineCmd::DuplicateBrush { uuid, reply })
+        .unwrap_or_default();
+    if new_uuid.is_empty() {
+        jstring_or_null(&env, None)
+    } else {
+        jstring_or_null(&env, Some(new_uuid))
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeResetBuiltInBrush(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuid: JString,
+) -> jboolean {
+    let Some(uuid) = path_from_jstring(&mut env, &brush_uuid) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::ResetBuiltInBrush { uuid, reply })
+            .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeDeleteCustomBrush(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuid: JString,
+) -> jboolean {
+    let Some(uuid) = path_from_jstring(&mut env, &brush_uuid) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::DeleteCustomBrush { uuid, reply })
+            .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeImportCustomDabShape(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuid: JString,
+    image_path: JString,
+) -> jboolean {
+    let (Some(uuid), Some(path)) = (
+        path_from_jstring(&mut env, &brush_uuid),
+        path_from_jstring(&mut env, &image_path),
+    ) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::ImportCustomDabShape {
+            uuid,
+            path,
+            invert: false,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeImportCustomDabShapeWithInvert(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuid: JString,
+    image_path: JString,
+    invert: jboolean,
+) -> jboolean {
+    let (Some(uuid), Some(path)) = (
+        path_from_jstring(&mut env, &brush_uuid),
+        path_from_jstring(&mut env, &image_path),
+    ) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::ImportCustomDabShape {
+            uuid,
+            path,
+            invert: invert != JNI_FALSE,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeExportBrushPack(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuids: JObjectArray,
+    output_path: JString,
+) -> jboolean {
+    let Some(path) = path_from_jstring(&mut env, &output_path) else {
+        return JNI_FALSE;
+    };
+    let uuids = read_string_array(&mut env, &brush_uuids);
+    jbool(
+        engine::send_sync(|reply| EngineCmd::ExportBrushPack {
+            uuids,
+            path,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeImportBrushPack(
+    mut env: JNIEnv,
+    _this: JObject,
+    file_path: JString,
+) -> jint {
+    let Some(path) = path_from_jstring(&mut env, &file_path) else {
+        return -1;
+    };
+    if let Some(count) = engine::send_sync(|reply| EngineCmd::ImportBrushPack { path: path.clone(), reply }) {
+        return count;
+    }
+    // No canvas is open yet (e.g. the app was launched via a .conibrush VIEW
+    // intent from the gallery). Import straight into the on-disk library so
+    // the next engine start picks the brushes up without touching any data.
+    let Some(dir) = engine::storage_dir() else {
+        return -1;
+    };
+    let mut lib = crate::brush_studio::BrushLibrary::load(Some(dir.as_path()));
+    match lib.import_pack(std::path::Path::new(&path)) {
+        Ok(count) => {
+            if lib.save() {
+                count as jint
+            } else {
+                -1
+            }
+        }
+        Err(_) => -1,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeCreateBrushGroup(
+    mut env: JNIEnv,
+    _this: JObject,
+    name: JString,
+) -> jstring {
+    let Some(name) = path_from_jstring(&mut env, &name) else {
+        return jstring_or_null(&env, None);
+    };
+    let id = engine::send_sync(|reply| EngineCmd::CreateBrushGroup { name, reply })
+        .unwrap_or_default();
+    jstring_or_null(&env, Some(id))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeRenameBrushGroup(
+    mut env: JNIEnv,
+    _this: JObject,
+    group_id: JString,
+    name: JString,
+) -> jboolean {
+    let (Some(id), Some(name)) = (
+        path_from_jstring(&mut env, &group_id),
+        path_from_jstring(&mut env, &name),
+    ) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::RenameBrushGroup { id, name, reply })
+            .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeDeleteBrushGroup(
+    mut env: JNIEnv,
+    _this: JObject,
+    group_id: JString,
+) -> jboolean {
+    let Some(id) = path_from_jstring(&mut env, &group_id) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::DeleteBrushGroup { id, reply })
+            .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeAssignBrushGroup(
+    mut env: JNIEnv,
+    _this: JObject,
+    brush_uuid: JString,
+    group_id: JString,
+) -> jboolean {
+    let (Some(uuid), Some(group_id)) = (
+        path_from_jstring(&mut env, &brush_uuid),
+        path_from_jstring(&mut env, &group_id),
+    ) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::AssignBrushGroup {
+            uuid,
+            group_id,
+            reply,
+        })
+        .unwrap_or(false),
+    )
 }
 
 fn int_array_or_null(env: &JNIEnv, pixels: &[i32]) -> jintArray {

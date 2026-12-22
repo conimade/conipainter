@@ -285,10 +285,11 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                             .blockCanvasTouches()
                             .navigationBarsPadding()
                     ) {
-                        BrushLibraryPanel(
+                        BrushLibraryV07Panel(
                             controller = controller,
                             compact = false,
                             onClose = { ui.brushPanelOpen = false },
+                            onOpenStudio = { uuid -> ui.openBrushStudio(uuid) },
                             modifier = Modifier.weight(1f).fillMaxWidth()
                         )
                     }

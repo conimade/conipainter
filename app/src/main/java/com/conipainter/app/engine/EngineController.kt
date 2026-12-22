@@ -92,6 +92,11 @@ data class UiState(
     val grainEnabled: Boolean = false,
     val grainPenetration: Float = 0.55f,
     val grainPressureWeight: Float = 0.6f,
+    // v0.7 Brush Studio
+    val activeBrushUuid: String? = null,
+    val brushLibraryVersion: Long = 0L,
+    val brushLibraryLoadError: Boolean = false,
+    val v07Active: Boolean = false,
     val loaded: Boolean = false
 )
 
@@ -100,6 +105,147 @@ data class PaperInfoUi(
     val name: String,
     val builtin: Boolean
 )
+
+data class BrushItemUi(
+    val uuid: String,
+    val name: String,
+    val category: String,
+    val isBuiltIn: Boolean,
+    val isEraser: Boolean,
+    val isModified: Boolean,
+    val groupId: String?,
+    val defaultSize: Float,
+    val thumbnailPngBase64: String
+)
+
+data class BrushGroupUi(
+    val id: String,
+    val name: String
+)
+
+data class DynamicMappingUi(
+    val pressureWeight: Float = 0f,
+    val speedWeight: Float = 0f,
+    val tiltWeight: Float = 0f,
+    val randomJitter: Float = 0f,
+    val minValue: Float = 0f
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("pressure_weight", pressureWeight.toDouble())
+        .put("speed_weight", speedWeight.toDouble())
+        .put("tilt_weight", tiltWeight.toDouble())
+        .put("random_jitter", randomJitter.toDouble())
+        .put("min_value", minValue.toDouble())
+
+    companion object {
+        fun from(o: JSONObject?): DynamicMappingUi {
+            if (o == null) return DynamicMappingUi()
+            return DynamicMappingUi(
+                pressureWeight = o.optDouble("pressure_weight", 0.0).toFloat(),
+                speedWeight = o.optDouble("speed_weight", 0.0).toFloat(),
+                tiltWeight = o.optDouble("tilt_weight", 0.0).toFloat(),
+                randomJitter = o.optDouble("random_jitter", 0.0).toFloat(),
+                minValue = o.optDouble("min_value", 0.0).toFloat()
+            )
+        }
+    }
+}
+
+data class BrushDescriptorUi(
+    val uuid: String,
+    val name: String,
+    val category: String,
+    val isBuiltIn: Boolean,
+    val isEraser: Boolean,
+    val dabTextureId: Int,
+    val roundness: Float,
+    val baseAngleDeg: Float,
+    val followStrokeDir: Boolean,
+    val defaultSize: Float,
+    val spacingRatio: Float,
+    val scatterRadius: Float,
+    val countPerStep: Int,
+    val taperStart: Float,
+    val taperEnd: Float,
+    val sizeDynamics: DynamicMappingUi,
+    val opacityDynamics: DynamicMappingUi,
+    val flowDynamics: DynamicMappingUi,
+    val angleJitter: Float,
+    val grainEnabled: Boolean,
+    val grainPenetration: Float,
+    val grainBlendMode: Int,
+    val wetEdgeStrength: Float,
+    val wetEdgeWidth: Float,
+    val hueJitter: Float,
+    val saturationJitter: Float,
+    val brightnessJitter: Float
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("uuid", uuid)
+        .put("name", name)
+        .put("category", category)
+        .put("is_built_in", isBuiltIn)
+        .put("is_eraser", isEraser)
+        .put("dab_texture_id", dabTextureId)
+        .put("roundness", roundness.toDouble())
+        .put("base_angle_deg", baseAngleDeg.toDouble())
+        .put("follow_stroke_dir", followStrokeDir)
+        .put("default_size", defaultSize.toDouble())
+        .put("spacing_ratio", spacingRatio.toDouble())
+        .put("scatter_radius", scatterRadius.toDouble())
+        .put("count_per_step", countPerStep)
+        .put("taper_start", taperStart.toDouble())
+        .put("taper_end", taperEnd.toDouble())
+        .put("size_dynamics", sizeDynamics.toJson())
+        .put("opacity_dynamics", opacityDynamics.toJson())
+        .put("flow_dynamics", flowDynamics.toJson())
+        .put("angle_jitter", angleJitter.toDouble())
+        .put("grain_enabled", grainEnabled)
+        .put("grain_penetration", grainPenetration.toDouble())
+        .put("grain_blend_mode", grainBlendMode)
+        .put("wet_edge_strength", wetEdgeStrength.toDouble())
+        .put("wet_edge_width", wetEdgeWidth.toDouble())
+        .put("hue_jitter", hueJitter.toDouble())
+        .put("saturation_jitter", saturationJitter.toDouble())
+        .put("brightness_jitter", brightnessJitter.toDouble())
+
+    companion object {
+        fun fromJson(json: String): BrushDescriptorUi? = try {
+            val o = JSONObject(json)
+            BrushDescriptorUi(
+                uuid = o.optString("uuid"),
+                name = o.optString("name"),
+                category = o.optString("category"),
+                isBuiltIn = o.optBoolean("is_built_in", false),
+                isEraser = o.optBoolean("is_eraser", false),
+                dabTextureId = o.optInt("dab_texture_id", 0),
+                roundness = o.optDouble("roundness", 1.0).toFloat(),
+                baseAngleDeg = o.optDouble("base_angle_deg", 0.0).toFloat(),
+                followStrokeDir = o.optBoolean("follow_stroke_dir", false),
+                defaultSize = o.optDouble("default_size", 12.0).toFloat(),
+                spacingRatio = o.optDouble("spacing_ratio", 0.1).toFloat(),
+                scatterRadius = o.optDouble("scatter_radius", 0.0).toFloat(),
+                countPerStep = o.optInt("count_per_step", 1),
+                taperStart = o.optDouble("taper_start", 0.0).toFloat(),
+                taperEnd = o.optDouble("taper_end", 0.0).toFloat(),
+                sizeDynamics = DynamicMappingUi.from(o.optJSONObject("size_dynamics")),
+                opacityDynamics = DynamicMappingUi.from(o.optJSONObject("opacity_dynamics")),
+                flowDynamics = DynamicMappingUi.from(o.optJSONObject("flow_dynamics")),
+                angleJitter = o.optDouble("angle_jitter", 0.0).toFloat(),
+                grainEnabled = o.optBoolean("grain_enabled", false),
+                grainPenetration = o.optDouble("grain_penetration", 0.5).toFloat(),
+                grainBlendMode = o.optInt("grain_blend_mode", 0).coerceIn(0, 1),
+                wetEdgeStrength = o.optDouble("wet_edge_strength", 0.0).toFloat(),
+                wetEdgeWidth = o.optDouble("wet_edge_width", 0.1).toFloat(),
+                hueJitter = o.optDouble("hue_jitter", 0.0).toFloat(),
+                saturationJitter = o.optDouble("saturation_jitter", 0.0).toFloat(),
+                brightnessJitter = o.optDouble("brightness_jitter", 0.0).toFloat()
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+}
 
 /**
  * Thin observable bridge over the Rust engine. A periodic poller in the UI
@@ -246,6 +392,10 @@ class EngineController {
             grainEnabled = grainObj?.optBoolean("enabled", false) ?: false,
             grainPenetration = (grainObj?.optDouble("penetration", 0.55) ?: 0.55).toFloat(),
             grainPressureWeight = (grainObj?.optDouble("pressureWeight", 0.6) ?: 0.6).toFloat(),
+            activeBrushUuid = if (o.isNull("activeBrushUuid")) null else o.optString("activeBrushUuid", "").takeIf { it.isNotBlank() },
+            brushLibraryVersion = o.optLong("brushLibraryVersion", 0L),
+            brushLibraryLoadError = o.optBoolean("brushLibraryLoadError", false),
+            v07Active = o.optBoolean("v07Active", false),
             loaded = true
         )
     }
@@ -684,6 +834,192 @@ class EngineController {
         ConiPainterJNI.nativeRenderPaperPreview(widthPx, heightPx)
     } catch (_: Throwable) {
         null
+    }
+
+    // ------------------------------------------------------------ v0.7 Brush Studio & .conibrush
+
+    /** 35 built-ins + custom brushes with cached 128px waveform PNGs. */
+    var brushItems by mutableStateOf<List<BrushItemUi>>(emptyList())
+        private set
+    var brushGroups by mutableStateOf<List<BrushGroupUi>>(emptyList())
+        private set
+    var brushSelectedUuid by mutableStateOf<String?>(null)
+        private set
+    var brushLibraryTick by mutableStateOf(0L)
+        private set
+    /** Bumped after an import/share so library views refresh. */
+    var brushImportEpoch by mutableStateOf(0)
+
+    fun refreshBrushLibrary() {
+        try {
+            ConiPainterJNI.nativeGetAllBrushesJson()?.let { json ->
+                if (json.length > 2) {
+                    val arr = JSONArray(json)
+                    val items = ArrayList<BrushItemUi>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        items.add(
+                            BrushItemUi(
+                                uuid = o.optString("uuid"),
+                                name = o.optString("name"),
+                                category = o.optString("category"),
+                                isBuiltIn = o.optBoolean("isBuiltIn", false),
+                                isEraser = o.optBoolean("isEraser", false),
+                                isModified = o.optBoolean("isModified", false),
+                                groupId = if (o.isNull("groupId")) null else o.optString("groupId").takeIf { it.isNotBlank() },
+                                defaultSize = o.optDouble("defaultSize", 12.0).toFloat(),
+                                thumbnailPngBase64 = o.optString("thumbnailPngBase64", "")
+                            )
+                        )
+                    }
+                    brushItems = items
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            ConiPainterJNI.nativeGetBrushGroupsJson()?.let { json ->
+                if (json.length > 2) {
+                    val arr = JSONArray(json)
+                    val groups = ArrayList<BrushGroupUi>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        groups.add(BrushGroupUi(o.optString("id"), o.optString("name")))
+                    }
+                    brushGroups = groups
+                }
+            }
+        } catch (_: Throwable) {
+        }
+        try {
+            brushSelectedUuid = ConiPainterJNI.nativeGetSelectedBrushUuid()
+        } catch (_: Throwable) {
+        }
+        brushLibraryTick++
+    }
+
+    fun selectBrushUuid(uuid: String): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeSelectBrush(uuid)
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) {
+            brushSelectedUuid = uuid
+            refresh()
+        }
+        return ok
+    }
+
+    fun getBrushDescriptorJson(uuid: String): String? = try {
+        ConiPainterJNI.nativeGetBrushDescriptorJson(uuid)
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun updateBrushDescriptorJson(uuid: String, json: String): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeUpdateBrushDescriptorJson(uuid, json)
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) {
+            refreshBrushLibrary()
+            refresh()
+        }
+        return ok
+    }
+
+    fun duplicateBrush(uuid: String): String? {
+        val newUuid = try {
+            ConiPainterJNI.nativeDuplicateBrush(uuid)
+        } catch (_: Throwable) {
+            null
+        }
+        refreshBrushLibrary()
+        return newUuid
+    }
+
+    fun resetBuiltInBrush(uuid: String): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeResetBuiltInBrush(uuid)
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) {
+            refreshBrushLibrary()
+            refresh()
+        }
+        return ok
+    }
+
+    fun deleteCustomBrush(uuid: String): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeDeleteCustomBrush(uuid)
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) {
+            refreshBrushLibrary()
+            refresh()
+        }
+        return ok
+    }
+
+    fun importCustomDabShape(uuid: String, imagePath: String, invert: Boolean): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeImportCustomDabShapeWithInvert(uuid, imagePath, invert)
+        } catch (_: Throwable) {
+            try {
+                ConiPainterJNI.nativeImportCustomDabShape(uuid, imagePath)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        if (ok) refreshBrushLibrary()
+        return ok
+    }
+
+    fun exportBrushPack(uuids: List<String>, outputPath: String): Boolean = try {
+        ConiPainterJNI.nativeExportBrushPack(uuids.toTypedArray(), outputPath)
+    } catch (_: Throwable) {
+        false
+    }
+
+    fun importBrushPack(filePath: String): Int = try {
+        ConiPainterJNI.nativeImportBrushPack(filePath)
+    } catch (_: Throwable) {
+        -1
+    }
+
+    fun createBrushGroup(name: String): String? = try {
+        ConiPainterJNI.nativeCreateBrushGroup(name)
+    } catch (_: Throwable) {
+        null
+    }?.also { refreshBrushLibrary() }
+
+    fun renameBrushGroup(id: String, name: String): Boolean = try {
+        ConiPainterJNI.nativeRenameBrushGroup(id, name)
+    } catch (_: Throwable) {
+        false
+    }.also { if (it) refreshBrushLibrary() }
+
+    fun deleteBrushGroup(id: String): Boolean = try {
+        ConiPainterJNI.nativeDeleteBrushGroup(id)
+    } catch (_: Throwable) {
+        false
+    }.also { if (it) refreshBrushLibrary() }
+
+    fun assignBrushGroup(uuid: String, groupId: String?): Boolean = try {
+        ConiPainterJNI.nativeAssignBrushGroup(uuid, groupId ?: "")
+    } catch (_: Throwable) {
+        false
+    }.also { if (it) refreshBrushLibrary() }
+
+    fun exportPngToPath(path: String): Boolean = try {
+        ConiPainterJNI.nativeExportPng(path)
+    } catch (_: Throwable) {
+        false
     }
 
     // ------------------------------------------------------------ viewport

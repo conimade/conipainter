@@ -2,6 +2,7 @@ use crate::brush::{StrokePoint, Tool};
 use crate::brush_preset::{
     adjust_size_by_step, BrushId, BrushPresetRegistry, BrushRegistryData, PRESETS,
 };
+use crate::brush_studio::{BrushDescriptor, BrushLibrary};
 use crate::document::{render_layer_thumbnail_argb, Document, MAX_DRAW_LAYERS};
 use crate::layer::BlendMode;
 use crate::paper::{
@@ -158,6 +159,25 @@ pub enum EngineCmd {
         height_px: u32,
         reply: Sender<Vec<i32>>,
     },
+    // ------------------------------------------------------------ v0.7 Brush Studio
+    /// FR-701: activates a brush from the standalone brush_library.json.
+    SelectBrushByUuid { uuid: String, reply: Sender<bool> },
+    GetSelectedBrushUuid { reply: Sender<String> },
+    /// FR-701/702: full library JSON with 128px waveform PNG thumbnails.
+    QueryAllBrushesJson { reply: Sender<String> },
+    QueryBrushGroupsJson { reply: Sender<String> },
+    QueryBrushDescriptorJson { uuid: String, reply: Sender<String> },
+    UpdateBrushDescriptorJson { uuid: String, json: String, reply: Sender<bool> },
+    DuplicateBrush { uuid: String, reply: Sender<String> },
+    ResetBuiltInBrush { uuid: String, reply: Sender<bool> },
+    DeleteCustomBrush { uuid: String, reply: Sender<bool> },
+    ImportCustomDabShape { uuid: String, path: String, invert: bool, reply: Sender<bool> },
+    ExportBrushPack { uuids: Vec<String>, path: String, reply: Sender<bool> },
+    ImportBrushPack { path: String, reply: Sender<i32> },
+    CreateBrushGroup { name: String, reply: Sender<String> },
+    RenameBrushGroup { id: String, name: String, reply: Sender<bool> },
+    DeleteBrushGroup { id: String, reply: Sender<bool> },
+    AssignBrushGroup { uuid: String, group_id: String, reply: Sender<bool> },
 }
 
 enum SaverMsg {
@@ -423,6 +443,11 @@ struct UiSnapshot {
     // v0.6 paper console state
     paper: PaperUi,
     brush_grain: BrushGrainUi,
+    // v0.7 Brush Studio state
+    active_brush_uuid: Option<String>,
+    brush_library_version: u64,
+    brush_library_load_error: bool,
+    v07_active: bool,
 }
 
 #[derive(PartialEq)]
@@ -492,6 +517,13 @@ struct EngineState {
     // v0.6 paper console preview cache
     preview_key: Option<PreviewKey>,
     preview_pixels: Vec<i32>,
+    // v0.7 Brush Studio library + persistence
+    brush_library: BrushLibrary,
+    brush_library_dirty: bool,
+    brush_library_due: Option<Instant>,
+    v07_active: bool,
+    v07_last_brush: Option<String>,
+    v07_last_eraser: Option<String>,
 }
 
 impl EngineState {
@@ -724,6 +756,46 @@ impl EngineState {
         }
     }
 
+    fn schedule_brush_library_save(&mut self) {
+        self.brush_library_dirty = true;
+        self.brush_library_due = Some(Instant::now() + Duration::from_millis(400));
+    }
+
+    fn flush_brush_library(&mut self) {
+        if !self.brush_library_dirty {
+            return;
+        }
+        self.brush_library_dirty = false;
+        self.brush_library_due = None;
+        if self.brush_library.dir.is_some() {
+            let _ = self.brush_library.save();
+        }
+    }
+
+    /// v0.7: activates a brush descriptor for subsequent strokes and syncs the
+    /// legacy size/opacity params for the active tool so existing controls work.
+    fn activate_v07_brush(&mut self, uuid: &str) -> bool {
+        if !self.brush_library.select(uuid) {
+            return false;
+        }
+        let desc = self.brush_library.selected();
+        self.v07_active = true;
+        if desc.is_eraser {
+            self.tool = Tool::Eraser;
+            self.v07_last_eraser = Some(desc.uuid.clone());
+        } else if self.tool == Tool::Eraser || self.tool == Tool::Brush {
+            self.tool = Tool::Brush;
+            self.v07_last_brush = Some(desc.uuid.clone());
+        }
+        let active = self.brushes.selected();
+        self.brushes.set_params(active, desc.default_size, 1.0);
+        self.sync_brush_grain();
+        self.paint_dirty = true;
+        self.schedule_brush_library_save();
+        self.schedule_brush_settings_save();
+        true
+    }
+
     fn schedule_stylus_settings_save(&mut self) {
         self.stylus_settings_dirty = true;
         self.stylus_settings_due = Some(Instant::now() + Duration::from_millis(400));
@@ -887,6 +959,10 @@ impl EngineState {
             predicted_active: !self.predicted.is_empty(),
             paper,
             brush_grain,
+            active_brush_uuid: self.brush_library.data.selected_uuid.clone(),
+            brush_library_version: self.brush_library.version,
+            brush_library_load_error: self.brush_library.load_error,
+            v07_active: self.v07_active,
         };
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
     }
@@ -987,6 +1063,51 @@ impl EngineState {
         }
     }
 
+    /// Shared stroke-start path for touch and stylus real samples. Uses the
+    /// v0.7 Brush Studio descriptor when active, otherwise legacy presets.
+    fn begin_engine_stroke(&mut self, point: StrokePoint, tilt: f32, angle: f32) {
+        let preset = *self.brushes.selected().preset();
+        let stab_level = if self.v07_active || preset.id != BrushId::GPen {
+            self.doc.stabilizer_level
+        } else {
+            0.0
+        };
+        self.stabilizer.set_level(stab_level);
+        let (sp, spr) = self.stabilizer.begin(Vec2::new(point.x, point.y), point.pressure);
+        let filtered = StrokePoint {
+            x: sp.x,
+            y: sp.y,
+            pressure: spr,
+        };
+        let (size, opacity) = self.active_size_opacity();
+        let result = if self.v07_active {
+            let desc = self.brush_library.selected();
+            self.doc
+                .begin_stroke_v07(&desc, size, opacity, self.color_argb, filtered, tilt, angle)
+        } else {
+            self.doc.begin_stroke_with_preset_tilt(
+                preset,
+                size,
+                opacity,
+                self.color_argb,
+                filtered,
+                tilt,
+                angle,
+            )
+        };
+        match result {
+            Ok(tiles) => {
+                let layer_id = self.doc.active_layer_id;
+                self.mark_tiles(layer_id, tiles);
+                self.paint_dirty = true;
+            }
+            Err(msg) => {
+                self.stabilizer.reset();
+                self.push_message(msg);
+            }
+        }
+    }
+
     /// Applies one *real* (non-predicted) sample to tools / active stroke.
     fn apply_stylus_real_sample(
         &mut self,
@@ -1032,39 +1153,7 @@ impl EngineState {
             if action == 2 || action == 3 {
                 return;
             }
-            let preset = *self.brushes.selected().preset();
-            let stab_level = if preset.id == BrushId::GPen {
-                0.0
-            } else {
-                self.doc.stabilizer_level
-            };
-            self.stabilizer.set_level(stab_level);
-            let (sp, spr) = self.stabilizer.begin(Vec2::new(point.x, point.y), point.pressure);
-            let filtered = StrokePoint {
-                x: sp.x,
-                y: sp.y,
-                pressure: spr,
-            };
-            let (size, opacity) = self.active_size_opacity();
-            match self.doc.begin_stroke_with_preset_tilt(
-                preset,
-                size,
-                opacity,
-                self.color_argb,
-                filtered,
-                tilt,
-                angle,
-            ) {
-                Ok(tiles) => {
-                    let layer_id = self.doc.active_layer_id;
-                    self.mark_tiles(layer_id, tiles);
-                    self.paint_dirty = true;
-                }
-                Err(msg) => {
-                    self.stabilizer.reset();
-                    self.push_message(msg);
-                }
-            }
+            self.begin_engine_stroke(point, tilt, angle);
             return;
         }
         let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
@@ -1287,36 +1376,7 @@ impl EngineState {
                 if self.doc.is_stroking() {
                     return;
                 }
-                let preset = *self.brushes.selected().preset();
-                let stab_level = if preset.id == BrushId::GPen {
-                    0.0
-                } else {
-                    self.doc.stabilizer_level
-                };
-                self.stabilizer.set_level(stab_level);
-                let (sp, spr) = self.stabilizer.begin(Vec2::new(point.x, point.y), point.pressure);
-                let filtered = StrokePoint {
-                    x: sp.x,
-                    y: sp.y,
-                    pressure: spr,
-                };
-                let (size, opacity) = self.active_size_opacity();
-                match self.doc.begin_stroke_with_preset(
-                    preset,
-                    size,
-                    opacity,
-                    self.color_argb,
-                    filtered,
-                ) {
-                    Ok(tiles) => {
-                        let layer_id = self.doc.active_layer_id;
-                        self.mark_tiles(layer_id, tiles);
-                    }
-                    Err(msg) => {
-                        self.stabilizer.reset();
-                        self.push_message(msg);
-                    }
-                }
+                self.begin_engine_stroke(point, 0.0, 0.0);
             }
             1 => {
                 if !self.doc.is_stroking() {
@@ -1578,12 +1638,65 @@ impl EngineState {
                     Tool::Brush => {
                         let id = self.brushes.last_brush();
                         self.brushes.select(id);
+                        if self.v07_active {
+                            let want_eraser = false;
+                            let target = self
+                                .v07_last_brush
+                                .clone()
+                                .filter(|u| {
+                                    self.brush_library
+                                        .get(u)
+                                        .map(|b| b.is_eraser == want_eraser && b.is_eraser == false)
+                                        .unwrap_or(false)
+                                })
+                                .or_else(|| {
+                                    self.brush_library
+                                        .all_brushes()
+                                        .into_iter()
+                                        .find(|b| !b.is_eraser)
+                                        .map(|b| b.uuid)
+                                });
+                            if let Some(u) = target {
+                                if self.brush_library.select(&u) {
+                                    let desc = self.brush_library.selected();
+                                    self.brushes.set_params(id, desc.default_size, 1.0);
+                                    self.v07_last_brush = Some(u);
+                                    self.schedule_brush_library_save();
+                                }
+                            }
+                        }
                         self.sync_brush_grain();
                         self.schedule_brush_settings_save();
                     }
                     Tool::Eraser => {
                         let id = self.brushes.last_eraser();
                         self.brushes.select(id);
+                        if self.v07_active {
+                            let target = self
+                                .v07_last_eraser
+                                .clone()
+                                .filter(|u| {
+                                    self.brush_library
+                                        .get(u)
+                                        .map(|b| b.is_eraser)
+                                        .unwrap_or(false)
+                                })
+                                .or_else(|| {
+                                    self.brush_library
+                                        .all_brushes()
+                                        .into_iter()
+                                        .find(|b| b.is_eraser)
+                                        .map(|b| b.uuid)
+                                });
+                            if let Some(u) = target {
+                                if self.brush_library.select(&u) {
+                                    let desc = self.brush_library.selected();
+                                    self.brushes.set_params(id, desc.default_size, 1.0);
+                                    self.v07_last_eraser = Some(u);
+                                    self.schedule_brush_library_save();
+                                }
+                            }
+                        }
                         self.sync_brush_grain();
                         self.schedule_brush_settings_save();
                     }
@@ -1600,6 +1713,7 @@ impl EngineState {
             }
             EngineCmd::SelectBrushPreset { brush_id } => {
                 if let Some(id) = BrushId::from_u32(brush_id) {
+                    self.v07_active = false;
                     self.brushes.select(id);
                     self.tool = if id.preset().is_eraser {
                         Tool::Eraser
@@ -2098,6 +2212,185 @@ impl EngineState {
                 let pixels = self.paper_preview(width_px, height_px);
                 let _ = reply.send(pixels);
             }
+            EngineCmd::SelectBrushByUuid { uuid, reply } => {
+                let ok = self.activate_v07_brush(&uuid);
+                if !ok {
+                    self.push_message("未找到所选笔刷");
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::GetSelectedBrushUuid { reply } => {
+                let uuid = self
+                    .brush_library
+                    .data
+                    .selected_uuid
+                    .clone()
+                    .unwrap_or_else(|| "builtin-sketch-01".to_string());
+                let _ = reply.send(uuid);
+            }
+            EngineCmd::QueryAllBrushesJson { reply } => {
+                let _ = reply.send(self.brush_library.all_brushes_json());
+            }
+            EngineCmd::QueryBrushGroupsJson { reply } => {
+                let _ = reply.send(self.brush_library.groups_json());
+            }
+            EngineCmd::QueryBrushDescriptorJson { uuid, reply } => {
+                let json = self
+                    .brush_library
+                    .get(&uuid)
+                    .map(|d| d.to_json())
+                    .unwrap_or_default();
+                let _ = reply.send(json);
+            }
+            EngineCmd::UpdateBrushDescriptorJson { uuid, json, reply } => {
+                let ok = match BrushDescriptor::from_json(&json) {
+                    Ok(mut desc) => {
+                        desc.uuid = uuid.clone();
+                        match self.brush_library.update(desc) {
+                            Ok(_) => true,
+                            Err(err) => {
+                                self.push_message(err);
+                                false
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.push_message(err);
+                        false
+                    }
+                };
+                if ok {
+                    if self.v07_active && self.brush_library.data.selected_uuid.as_deref() == Some(uuid.as_str()) {
+                        let desc = self.brush_library.selected();
+                        let active = self.brushes.selected();
+                        let (_, opacity) = self.brushes.params(active);
+                        self.brushes.set_params(active, desc.default_size, opacity);
+                        self.sync_brush_grain();
+                    }
+                    self.schedule_brush_library_save();
+                    self.schedule_brush_settings_save();
+                    self.paint_dirty = true;
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::DuplicateBrush { uuid, reply } => {
+                let new_uuid = match self.brush_library.duplicate(&uuid) {
+                    Ok(copy) => {
+                        self.schedule_brush_library_save();
+                        copy.uuid
+                    }
+                    Err(err) => {
+                        self.push_message(err);
+                        String::new()
+                    }
+                };
+                let _ = reply.send(new_uuid);
+            }
+            EngineCmd::ResetBuiltInBrush { uuid, reply } => {
+                let ok = self.brush_library.reset_builtin(&uuid);
+                if ok {
+                    self.schedule_brush_library_save();
+                    if self.v07_active && self.brush_library.data.selected_uuid.as_deref() == Some(uuid.as_str()) {
+                        let desc = self.brush_library.selected();
+                        let active = self.brushes.selected();
+                        let (_, opacity) = self.brushes.params(active);
+                        self.brushes.set_params(active, desc.default_size, opacity);
+                    }
+                    self.paint_dirty = true;
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::DeleteCustomBrush { uuid, reply } => {
+                let ok = self.brush_library.delete_custom(&uuid);
+                if ok {
+                    if self.v07_active && self.brush_library.data.selected_uuid.as_deref() == Some(uuid.as_str()) {
+                        let fallback = self.brush_library.selected();
+                        self.v07_active = false;
+                        let _ = self.activate_v07_brush(&fallback.uuid);
+                    }
+                    self.schedule_brush_library_save();
+                    self.paint_dirty = true;
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::ImportCustomDabShape { uuid, path, invert, reply } => {
+                let ok = match self
+                    .brush_library
+                    .import_custom_dab_shape(&uuid, Path::new(&path), invert)
+                {
+                    Ok(_) => {
+                        self.schedule_brush_library_save();
+                        self.push_message("已导入自定义笔尖");
+                        self.paint_dirty = true;
+                        true
+                    }
+                    Err(err) => {
+                        self.push_message(format!("导入笔尖失败: {}", err));
+                        false
+                    }
+                };
+                let _ = reply.send(ok);
+            }
+            EngineCmd::ExportBrushPack { uuids, path, reply } => {
+                let ok = match self.brush_library.write_pack(&uuids, Path::new(&path)) {
+                    Ok(_) => {
+                        self.push_message(format!("已导出笔刷包（{} 款）", uuids.len()));
+                        true
+                    }
+                    Err(err) => {
+                        self.push_message(format!("导出笔刷包失败: {}", err));
+                        false
+                    }
+                };
+                let _ = reply.send(ok);
+            }
+            EngineCmd::ImportBrushPack { path, reply } => {
+                let result = self.brush_library.import_pack(Path::new(&path));
+                let code = match result {
+                    Ok(n) => {
+                        self.schedule_brush_library_save();
+                        self.push_message(format!("已导入 {} 款笔刷", n));
+                        self.paint_dirty = true;
+                        n as i32
+                    }
+                    Err(err) => {
+                        self.push_message(format!("导入笔刷包失败: {}", err));
+                        -1
+                    }
+                };
+                let _ = reply.send(code);
+            }
+            EngineCmd::CreateBrushGroup { name, reply } => {
+                let group = self.brush_library.create_group(&name);
+                self.schedule_brush_library_save();
+                let _ = reply.send(group.id);
+            }
+            EngineCmd::RenameBrushGroup { id, name, reply } => {
+                let ok = self.brush_library.rename_group(&id, &name);
+                if ok {
+                    self.schedule_brush_library_save();
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::DeleteBrushGroup { id, reply } => {
+                let ok = self.brush_library.delete_group(&id);
+                if ok {
+                    self.schedule_brush_library_save();
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::AssignBrushGroup { uuid, group_id, reply } => {
+                let gid = if group_id.trim().is_empty() {
+                    None
+                } else {
+                    Some(group_id.as_str())
+                };
+                let ok = self.brush_library.assign_group(&uuid, gid);
+                if ok {
+                    self.schedule_brush_library_save();
+                }
+                let _ = reply.send(ok);
+            }
             EngineCmd::AutosaveFinished(result) => match result {
                 Ok(()) => {
                     self.saved_seq += 1;
@@ -2280,6 +2573,7 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         .ok();
 
     let brushes = load_brush_registry(storage_dir.as_deref());
+    let storage_dir_path = storage_dir.clone();
     doc.brush_grain = brushes.grain(brushes.selected());
     let stylus = storage_dir
         .as_deref()
@@ -2330,12 +2624,36 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         eraser_tip_override: None,
         preview_key: None,
         preview_pixels: Vec::new(),
+        brush_library: BrushLibrary::load(storage_dir_path.as_deref()),
+        brush_library_dirty: false,
+        brush_library_due: None,
+        v07_active: false,
+        v07_last_brush: None,
+        v07_last_eraser: None,
     };
+    if state.brush_library.loaded_from_disk {
+        let desc = state.brush_library.selected();
+        state.v07_active = true;
+        if desc.is_eraser {
+            state.tool = Tool::Eraser;
+            state.v07_last_eraser = Some(desc.uuid.clone());
+            let id = state.brushes.last_eraser();
+            state.brushes.select(id);
+            state.brushes.set_params(id, desc.default_size, 1.0);
+            state.sync_brush_grain();
+        } else {
+            state.v07_last_brush = Some(desc.uuid.clone());
+            let id = state.brushes.selected();
+            state.brushes.set_params(id, desc.default_size, 1.0);
+            state.sync_brush_grain();
+        }
+    }
 
     'outer: loop {
         let timeout = if state.autosave_due.is_some()
             || state.brush_settings_due.is_some()
             || state.stylus_settings_due.is_some()
+            || state.brush_library_due.is_some()
         {
             Duration::from_millis(25)
         } else {
@@ -2366,11 +2684,17 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
                 state.flush_stylus_settings();
             }
         }
+        if let Some(due) = state.brush_library_due {
+            if Instant::now() >= due {
+                state.flush_brush_library();
+            }
+        }
     }
 
     // Ensure saver thread terminates if the loop ended without Shutdown.
     state.flush_brush_settings();
     state.flush_stylus_settings();
+    state.flush_brush_library();
     let _ = state.saver_tx.send(SaverMsg::Shutdown);
     if let Some(join) = state.saver_join.take() {
         let _ = join.join();

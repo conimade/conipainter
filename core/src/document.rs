@@ -1,6 +1,9 @@
 use crate::blend::source_over_blend;
 use crate::brush::{Dab, StrokeInterpolator, StrokePoint, Tool};
 use crate::brush_preset::{BrushId, BrushPreset};
+use crate::brush_studio::{
+    dab_local_alpha_with, dab_texture_pixels, BrushDescriptor, V07Dab, V07StrokeGenerator,
+};
 use crate::flood_fill::{
     apply_antialiased_fill, canvas_pixel_seed, ScanlineFloodFill, TileGridCache,
 };
@@ -57,6 +60,11 @@ pub struct ActiveStroke {
     /// strokes are already rasterized pixels and never re-sampled, so changing
     /// the paper later only affects subsequent strokes.
     pub paper: Option<PaperStroke>,
+    /// v0.7 FR-702 brush descriptor when this stroke was started from the
+    /// Brush Studio library. None keeps the legacy v0.3 preset pipeline.
+    pub descriptor: Option<BrushDescriptor>,
+    /// v0.7 deterministic dab generator (Xoshiro256++ seeded per stroke).
+    pub v07_gen: Option<V07StrokeGenerator>,
 }
 
 impl ActiveStroke {
@@ -97,6 +105,8 @@ pub struct Document {
     pub next_layer_number: u32,
     pub history: History,
     pub stroke: Option<ActiveStroke>,
+    /// Monotonic per-document stroke seed for deterministic v0.7 dab RNG.
+    pub next_stroke_seed: u64,
 }
 
 impl Document {
@@ -126,6 +136,7 @@ impl Document {
             next_layer_number: 2,
             history: History::new(MAX_UNDO_STEPS),
             stroke: None,
+            next_stroke_seed: 1,
         }
     }
 
@@ -159,6 +170,7 @@ impl Document {
             next_layer_number,
             history: History::new(MAX_UNDO_STEPS),
             stroke: None,
+            next_stroke_seed: 1,
         }
     }
 
@@ -673,6 +685,8 @@ impl Document {
             mask: HashMap::new(),
             touched_order: Vec::new(),
             paper,
+            descriptor: None,
+            v07_gen: None,
         };
         let touched = stamp_dab(
             &mut self.layers,
@@ -685,24 +699,127 @@ impl Document {
         Ok(touched)
     }
 
+    /// v0.7 FR-702: starts a stroke driven by a Brush Studio descriptor.
+    pub fn begin_stroke_v07(
+        &mut self,
+        desc: &BrushDescriptor,
+        base_size: f32,
+        opacity: f32,
+        color_argb: u32,
+        p: StrokePoint,
+        tilt_rad: f32,
+        orientation_rad: f32,
+    ) -> Result<Vec<TileCoord>, String> {
+        let index = self.active_paint_index()?;
+        let layer_id = self.layers[index].id;
+        let mut d = desc.clone();
+        d.sanitize();
+        let is_eraser = d.is_eraser;
+        let tool = if is_eraser { Tool::Eraser } else { Tool::Brush };
+        let preset = if is_eraser {
+            *BrushId::HardEraser.preset()
+        } else {
+            *BrushId::HardRound.preset()
+        };
+        let (interp, _first) =
+            StrokeInterpolator::new_with_preset_tilt(p, base_size, preset, tilt_rad, orientation_rad);
+        let paper = if d.grain_enabled && !is_eraser {
+            let grain = BrushGrainParams {
+                grain_enabled: true,
+                grain_penetration: d.grain_penetration,
+                pressure_to_grain: 0.5,
+            }
+            .sanitized();
+            texture_for(self.paper.active_paper, self.custom_paper.as_ref())
+                .map(|tex| PaperStroke::new(tex, self.paper, grain))
+        } else {
+            None
+        };
+        let seed = self.next_stroke_seed;
+        self.next_stroke_seed = self.next_stroke_seed.wrapping_add(1).max(1);
+        let mut gen = V07StrokeGenerator::new(
+            &d,
+            base_size,
+            opacity.clamp(0.0, 1.0),
+            color_argb,
+            seed,
+            p,
+            tilt_rad,
+            orientation_rad,
+        );
+        let first_dabs = gen.initial_dabs(p, tilt_rad, orientation_rad);
+        let mut stroke = ActiveStroke {
+            layer_id,
+            tool,
+            preset,
+            opacity: opacity.clamp(0.0, 1.0),
+            color_argb,
+            interp,
+            before: HashMap::new(),
+            mask: HashMap::new(),
+            touched_order: Vec::new(),
+            paper,
+            descriptor: Some(d),
+            v07_gen: Some(gen),
+        };
+        let mut set: HashSet<TileCoord> = HashSet::new();
+        for dab in &first_dabs {
+            for coord in stamp_v07_dab(
+                &mut self.layers,
+                self.width as i32,
+                self.height as i32,
+                &mut stroke,
+                dab,
+            ) {
+                set.insert(coord);
+            }
+        }
+        self.stroke = Some(stroke);
+        let mut out: Vec<TileCoord> = set.into_iter().collect();
+        out.sort();
+        Ok(out)
+    }
+
     pub fn stroke_to(&mut self, p: StrokePoint) -> Vec<TileCoord> {
         let Some(stroke) = self.stroke.as_mut() else {
             return Vec::new();
         };
-        let dabs = stroke.interp.push_point(p, 0.0);
-        if dabs.is_empty() {
-            return Vec::new();
-        }
         let mut set: HashSet<TileCoord> = HashSet::new();
-        for dab in &dabs {
-            for coord in stamp_dab(
-                &mut self.layers,
-                self.width as i32,
-                self.height as i32,
-                stroke,
-                dab,
-            ) {
-                set.insert(coord);
+        if stroke.v07_gen.is_some() {
+            let (tilt, orientation) = stroke.interp.tilt();
+            let dabs = match stroke.v07_gen.as_mut() {
+                Some(gen) => gen.push_point(p, tilt, orientation, 8.0),
+                None => Vec::new(),
+            };
+            if !dabs.is_empty() {
+                let mut stroke = self.stroke.take().unwrap();
+                for dab in &dabs {
+                    for coord in stamp_v07_dab(
+                        &mut self.layers,
+                        self.width as i32,
+                        self.height as i32,
+                        &mut stroke,
+                        dab,
+                    ) {
+                        set.insert(coord);
+                    }
+                }
+                self.stroke = Some(stroke);
+            }
+        } else {
+            let dabs = stroke.interp.push_point(p, 0.0);
+            if !dabs.is_empty() {
+                for dab in &dabs {
+                    for coord in stamp_dab(
+                        &mut self.layers,
+                        self.width as i32,
+                        self.height as i32,
+                        stroke,
+                        dab,
+                    ) {
+                        set.insert(coord);
+                    }
+                }
             }
         }
         let mut out: Vec<TileCoord> = set.into_iter().collect();
@@ -714,6 +831,18 @@ impl Document {
     /// layer id when the stroke actually modified pixels.
     pub fn end_stroke(&mut self) -> Option<u32> {
         let mut stroke = self.stroke.take()?;
+        if let Some(mut gen) = stroke.v07_gen.take() {
+            let tail = gen.finish_dabs();
+            for dab in &tail {
+                let _ = stamp_v07_dab(
+                    &mut self.layers,
+                    self.width as i32,
+                    self.height as i32,
+                    &mut stroke,
+                    dab,
+                );
+            }
+        }
         if stroke.touched_order.is_empty() {
             return None;
         }
@@ -778,6 +907,23 @@ impl Document {
         let Some(stroke) = self.stroke.as_ref() else {
             return Vec::new();
         };
+        if let Some(gen) = stroke.v07_gen.as_ref() {
+            let mut gen = gen.clone();
+            let mut out = Vec::new();
+            for (p, tilt, orientation) in samples {
+                for d in gen.push_point(*p, *tilt, *orientation, 8.0) {
+                    out.push(Dab {
+                        x: d.x,
+                        y: d.y,
+                        radius: d.radius,
+                        pressure: d.pressure,
+                        tilt_rad: d.tilt_rad,
+                        orientation_rad: d.orientation_rad,
+                    });
+                }
+            }
+            return out;
+        }
         let mut interp = stroke.interp.clone();
         let mut out = Vec::new();
         for (p, tilt, orientation) in samples {
@@ -1754,5 +1900,244 @@ fn stamp_dab(
         }
     }
 
+    touched
+}
+
+
+/// v0.7 FR-702 CPU tile rasterizer for BrushDescriptor dabs. Supports rotated
+/// elliptical tips, procedural/custom texture alpha, wet edge, paper grain
+/// (height clip / multiply), per-dab color jitter, eraser DstOut and alpha
+/// lock. Keeps the same COW tile + undo snapshot contract as stamp_dab.
+fn stamp_v07_dab(
+    layers: &mut [Layer],
+    canvas_w: i32,
+    canvas_h: i32,
+    stroke: &mut ActiveStroke,
+    dab: &V07Dab,
+) -> Vec<TileCoord> {
+    let Some(layer_index) = layers.iter().position(|l| l.id == stroke.layer_id) else {
+        return Vec::new();
+    };
+    let layer = &mut layers[layer_index];
+    let is_eraser = stroke
+        .descriptor
+        .as_ref()
+        .map(|d| d.is_eraser)
+        .unwrap_or(stroke.tool == Tool::Eraser)
+        || stroke.tool == Tool::Eraser;
+    let alpha_locked = layer.alpha_locked;
+    if alpha_locked && is_eraser {
+        return Vec::new();
+    }
+    let rx = dab.radius.max(0.05);
+    let ry = dab.radius_y.max(0.05);
+    let outer = rx.max(ry) + 0.75;
+    let min_x = ((dab.x - outer).floor() as i32).max(0);
+    let max_x = ((dab.x + outer).ceil() as i32).min(canvas_w);
+    let min_y = ((dab.y - outer).floor() as i32).max(0);
+    let max_y = ((dab.y + outer).ceil() as i32).min(canvas_h);
+    if min_x >= max_x || min_y >= max_y || stroke.opacity <= 0.0 {
+        return Vec::new();
+    }
+    let cos_a = dab.rotation_rad.cos();
+    let sin_a = dab.rotation_rad.sin();
+    let outer2 = outer * outer;
+
+    let stroke_op = stroke.opacity.clamp(0.0, 1.0).max(1e-4);
+    let op_m = (dab.opacity / stroke_op).clamp(0.0, 1.0);
+    let flow = dab.flow.clamp(0.0, 1.0);
+    let [cr8, cg8, cb8, ca8] = argb_to_rgba(dab.color_argb);
+    let direct = dab.color_argb != stroke.color_argb;
+    let eraser_color = [cr8 as f32, cg8 as f32, cb8 as f32, ca8 as f32];
+    let tex_arc = if dab.texture_id != 0 {
+        dab_texture_pixels(dab.texture_id)
+    } else {
+        None
+    };
+    let tex_slice = tex_arc.as_ref().map(|v| v.as_slice());
+
+    let tx0 = min_x.div_euclid(TILE_SIZE_I32);
+    let tx1 = (max_x - 1).div_euclid(TILE_SIZE_I32);
+    let ty0 = min_y.div_euclid(TILE_SIZE_I32);
+    let ty1 = (max_y - 1).div_euclid(TILE_SIZE_I32);
+    let mut touched = Vec::new();
+
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let ox = tx * TILE_SIZE_I32;
+            let oy = ty * TILE_SIZE_I32;
+            let px0 = min_x.max(ox);
+            let px1 = max_x.min(ox + TILE_SIZE_I32);
+            let py0 = min_y.max(oy);
+            let py1 = max_y.min(oy + TILE_SIZE_I32);
+            let nx_cl = dab.x.clamp(px0 as f32, px1 as f32);
+            let ny_cl = dab.y.clamp(py0 as f32, py1 as f32);
+            let ddx = dab.x - nx_cl;
+            let ddy = dab.y - ny_cl;
+            if ddx * ddx + ddy * ddy >= outer2 {
+                continue;
+            }
+            let coord = TileCoord::new(tx, ty);
+            if !stroke.before.contains_key(&coord) {
+                let previous = layer.tiles.get(&coord).cloned();
+                stroke.before.insert(coord, previous);
+                stroke.touched_order.push(coord);
+            }
+            let base_tile: Option<Arc<TileData>> =
+                stroke.before.get(&coord).and_then(|o| o.clone());
+            let tile = layer.get_tile_mut(coord);
+            if !direct {
+                let _ = stroke.mask.entry(coord).or_insert_with(|| vec![0u8; TILE_SIZE * TILE_SIZE]);
+            }
+
+            for py in py0..py1 {
+                let dy = py as f32 + 0.5 - dab.y;
+                let dy2 = dy * dy;
+                if dy2 >= outer2 {
+                    continue;
+                }
+                for px in px0..px1 {
+                    let dx = px as f32 + 0.5 - dab.x;
+                    let d2 = dx * dx + dy2;
+                    if d2 >= outer2 {
+                        continue;
+                    }
+                    let u = dx * cos_a + dy * sin_a;
+                    let v = -dx * sin_a + dy * cos_a;
+                    let nx = u / rx;
+                    let ny = v / ry;
+                    let r2 = nx * nx + ny * ny;
+                    if r2 >= 1.0 {
+                        continue;
+                    }
+                    let mut coverage =
+                        dab_local_alpha_with(tex_slice, dab.texture_id, nx, ny);
+                    if coverage <= 0.0 {
+                        continue;
+                    }
+                    if dab.wet_edge_strength > 0.0 {
+                        let rr = r2.sqrt();
+                        let inner = 1.0 - dab.wet_edge_width.clamp(0.05, 0.40);
+                        if rr > inner {
+                            let w = ((rr - inner) / (1.0 - inner).max(0.001)).clamp(0.0, 1.0);
+                            let bump = (std::f32::consts::PI * w).sin();
+                            coverage =
+                                (coverage * (1.0 + dab.wet_edge_strength * bump * 0.85)).min(1.0);
+                        }
+                    }
+                    if dab.grain_enabled && !is_eraser {
+                        if let Some(paper) = &stroke.paper {
+                            let mask = paper.grain_mask_at(
+                                px as f32 + 0.5,
+                                py as f32 + 0.5,
+                                dab.pressure,
+                            );
+                            if dab.grain_blend_mode == 0 {
+                                // Height clip: light pressure catches peaks only.
+                                coverage *= mask;
+                            } else {
+                                // Multiply: pigment sink modulated by grain.
+                                coverage *= 1.0 - dab.grain_penetration * (1.0 - mask);
+                            }
+                        } else {
+                            let n = grain_noise(px, py);
+                            let gate = dab.grain_penetration * 0.6;
+                            let gated = ((n - gate) / (1.0 - gate).max(1e-4)).clamp(0.0, 1.0);
+                            coverage *= 0.35 + 0.65 * gated;
+                        }
+                    }
+                    let cov_eff = (coverage * flow * op_m).clamp(0.0, 1.0);
+                    if cov_eff <= 0.001 {
+                        continue;
+                    }
+                    let lx = (px - ox) as usize;
+                    let ly = (py - oy) as usize;
+                    let off = TileData::pixel_offset(lx, ly);
+                    if alpha_locked {
+                        let base_alpha = match &base_tile {
+                            Some(arc) => arc.pixels[off + 3],
+                            None => 0,
+                        };
+                        if base_alpha == 0 {
+                            continue;
+                        }
+                    }
+                    if direct {
+                        let a = (cov_eff * stroke_op).clamp(0.0, 1.0);
+                        let p = &mut tile.pixels[off..off + 4];
+                        let inv = 1.0 - a;
+                        if is_eraser {
+                            p[0] = (p[0] as f32 * inv + 0.5) as u8;
+                            p[1] = (p[1] as f32 * inv + 0.5) as u8;
+                            p[2] = (p[2] as f32 * inv + 0.5) as u8;
+                            p[3] = (p[3] as f32 * inv + 0.5) as u8;
+                        } else if alpha_locked {
+                            let ao = p[3] as f32;
+                            let t = ao / 255.0;
+                            p[0] = (eraser_color[0] * a * t + p[0] as f32 * inv + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                            p[1] = (eraser_color[1] * a * t + p[1] as f32 * inv + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                            p[2] = (eraser_color[2] * a * t + p[2] as f32 * inv + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                        } else {
+                            p[0] = (eraser_color[0] * a + p[0] as f32 * inv + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                            p[1] = (eraser_color[1] * a + p[1] as f32 * inv + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                            p[2] = (eraser_color[2] * a + p[2] as f32 * inv + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                            p[3] = (255.0 * a + p[3] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                        }
+                    } else {
+                        let mask_tile = stroke
+                            .mask
+                            .get_mut(&coord)
+                            .expect("mask tile allocated");
+                        let mi = ly * TILE_SIZE + lx;
+                        let cov8 = (cov_eff * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                        if cov8 <= mask_tile[mi] {
+                            continue;
+                        }
+                        mask_tile[mi] = cov8;
+                        let a = stroke_op * (mask_tile[mi] as f32 / 255.0);
+                        let base = match &base_tile {
+                            Some(arc) => [
+                                arc.pixels[off],
+                                arc.pixels[off + 1],
+                                arc.pixels[off + 2],
+                                arc.pixels[off + 3],
+                            ],
+                            None => [0, 0, 0, 0],
+                        };
+                        let p = &mut tile.pixels[off..off + 4];
+                        let inv = 1.0 - a;
+                        if is_eraser {
+                            p[0] = (base[0] as f32 * inv + 0.5) as u8;
+                            p[1] = (base[1] as f32 * inv + 0.5) as u8;
+                            p[2] = (base[2] as f32 * inv + 0.5) as u8;
+                            p[3] = (base[3] as f32 * inv + 0.5) as u8;
+                        } else if alpha_locked {
+                            let ao = base[3] as f32;
+                            let t = ao / 255.0;
+                            p[0] = (cr8 as f32 * a * t + base[0] as f32 * inv + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                            p[1] = (cg8 as f32 * a * t + base[1] as f32 * inv + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                            p[2] = (cb8 as f32 * a * t + base[2] as f32 * inv + 0.5)
+                                .clamp(0.0, 255.0) as u8;
+                            p[3] = base[3];
+                        } else {
+                            p[0] = (cr8 as f32 * a + base[0] as f32 * inv + 0.5).min(255.0) as u8;
+                            p[1] = (cg8 as f32 * a + base[1] as f32 * inv + 0.5).min(255.0) as u8;
+                            p[2] = (cb8 as f32 * a + base[2] as f32 * inv + 0.5).min(255.0) as u8;
+                            p[3] = (255.0 * a + base[3] as f32 * inv + 0.5).min(255.0) as u8;
+                        }
+                    }
+                }
+            }
+            touched.push(coord);
+        }
+    }
     touched
 }

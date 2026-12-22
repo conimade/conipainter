@@ -12,6 +12,7 @@
 pub mod blend;
 pub mod brush;
 pub mod brush_preset;
+pub mod brush_studio;
 pub mod document;
 pub mod engine;
 pub mod flood_fill;
@@ -46,3 +47,6 @@ mod tests_v05;
 
 #[cfg(test)]
 mod tests_v06;
+
+#[cfg(test)]
+mod tests_v07;

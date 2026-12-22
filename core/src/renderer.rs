@@ -387,6 +387,158 @@ fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> Result<glo
     }
 }
 
+
+// v0.7 FR-702 GPU InstancedDabBatcher: one glDrawArraysInstanced call for up
+// to 1500 dabs per frame. Per-instance layout is 36 bytes:
+//   [center_x, center_y, radius_x, radius_y, rotation_rad,
+//    premul_r, premul_g, premul_b, premul_a]
+pub const DAB_INSTANCE_FLOATS: usize = 9;
+pub const DAB_INSTANCE_BYTES: usize = 36;
+pub const MAX_DAB_INSTANCES_PER_FRAME: usize = 1500;
+
+const INSTANCED_DAB_VS: &str = r#"#version 300 es
+layout(location = 0) in vec2 aUnit;
+layout(location = 1) in vec2 iCenter;
+layout(location = 2) in vec2 iRadii;
+layout(location = 3) in float iRotation;
+layout(location = 4) in vec4 iColor;
+uniform mat4 uMvp;
+out vec2 vLocal;
+out vec4 vColor;
+void main() {
+    vec2 local = aUnit * 2.0 - 1.0;
+    vLocal = local;
+    vColor = iColor;
+    float c = cos(iRotation);
+    float s = sin(iRotation);
+    vec2 axis = vec2(local.x * iRadii.x, local.y * iRadii.y);
+    vec2 canvasPos = iCenter + vec2(axis.x * c - axis.y * s, axis.x * s + axis.y * c);
+    gl_Position = uMvp * vec4(canvasPos, 0.0, 1.0);
+}
+"#;
+
+const INSTANCED_DAB_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vLocal;
+in vec4 vColor;
+out vec4 outColor;
+void main() {
+    float r2 = dot(vLocal, vLocal);
+    if (r2 >= 1.0) discard;
+    // Gaussian round tip matching texture-id 0 analytic profile.
+    float edge = exp(-3.5);
+    float g = exp(-3.5 * r2);
+    float a = clamp((g - edge) / (1.0 - edge), 0.0, 1.0);
+    if (a <= 0.001) discard;
+    outColor = vec4(vColor.rgb * a, vColor.a * a);
+}
+"#;
+
+/// Single-DrawCall GPU instanced dab batcher. Supports both paint
+/// (premultiplied ONE / ONE_MINUS_SRC_ALPHA) and eraser
+/// (glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_ALPHA)) pipelines.
+pub struct InstancedDabBatcher {
+    program: glow::Program,
+    vao: glow::VertexArray,
+    quad_vbo: glow::Buffer,
+    inst_vbo: glow::Buffer,
+    inst_capacity: usize,
+}
+
+impl InstancedDabBatcher {
+    pub fn new(gl: &glow::Context) -> Result<Self, String> {
+        unsafe {
+            let program = compile_program(gl, INSTANCED_DAB_VS, INSTANCED_DAB_FS)?;
+            let vao = gl.create_vertex_array()?;
+            let quad_vbo = gl.create_buffer()?;
+            let inst_vbo = gl.create_buffer()?;
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad_vbo));
+            let quad: [f32; 12] = [
+                0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0,
+            ];
+            let qbytes = std::slice::from_raw_parts(quad.as_ptr() as *const u8, 48);
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, qbytes, glow::STATIC_DRAW);
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(inst_vbo));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &[0u8; 36], glow::DYNAMIC_DRAW);
+            let stride = DAB_INSTANCE_BYTES as i32;
+            // location 1: center vec2
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 0);
+            gl.vertex_attrib_divisor(1, 1);
+            // location 2: radii vec2
+            gl.enable_vertex_attrib_array(2);
+            gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, stride, 8);
+            gl.vertex_attrib_divisor(2, 1);
+            // location 3: rotation float
+            gl.enable_vertex_attrib_array(3);
+            gl.vertex_attrib_pointer_f32(3, 1, glow::FLOAT, false, stride, 16);
+            gl.vertex_attrib_divisor(3, 1);
+            // location 4: premultiplied color vec4
+            gl.enable_vertex_attrib_array(4);
+            gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 20);
+            gl.vertex_attrib_divisor(4, 1);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            Ok(Self {
+                program,
+                vao,
+                quad_vbo,
+                inst_vbo,
+                inst_capacity: 1,
+            })
+        }
+    }
+
+    /// Draws all instances in one glDrawArraysInstanced call, capping at the
+    /// 1500 dab/frame budget. mvp is the column-major canvas-to-clip matrix.
+    pub fn draw(
+        &self,
+        gl: &glow::Context,
+        mvp: &[f32; 16],
+        instances: &[[f32; DAB_INSTANCE_FLOATS]],
+        is_eraser: bool,
+    ) {
+        let count = instances.len().min(MAX_DAB_INSTANCES_PER_FRAME);
+        if count == 0 {
+            return;
+        }
+        unsafe {
+            gl.use_program(Some(self.program));
+            let loc_mvp = gl.get_uniform_location(self.program, "uMvp");
+            gl.uniform_matrix_4_f32_slice(loc_mvp.as_ref(), false, mvp);
+            gl.bind_vertex_array(Some(self.vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.inst_vbo));
+            let bytes = std::slice::from_raw_parts(
+                instances.as_ptr() as *const u8,
+                count * DAB_INSTANCE_BYTES,
+            );
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::DYNAMIC_DRAW);
+            gl.enable(glow::BLEND);
+            if is_eraser {
+                gl.blend_func(glow::ZERO, glow::ONE_MINUS_SRC_ALPHA);
+            } else {
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
+            gl.draw_arrays_instanced(glow::TRIANGLES, 0, 6, count as i32);
+            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+    }
+
+    pub fn destroy(&self, gl: &glow::Context) {
+        unsafe {
+            gl.delete_program(self.program);
+            gl.delete_vertex_array(self.vao);
+            gl.delete_buffer(self.quad_vbo);
+            gl.delete_buffer(self.inst_vbo);
+        }
+    }
+}
+
 unsafe fn create_render_target(
     gl: &glow::Context,
     w: i32,
@@ -462,6 +614,8 @@ pub struct Renderer {
     hover_prog: glow::Program,
     pred_prog: glow::Program,
     paper_prog: glow::Program,
+    /// v0.7 FR-702 single-DrawCall instanced dab batcher.
+    dab_batcher: InstancedDabBatcher,
     /// v0.6 FR-601 active paper 512x512 GL_R8 height map (256 KiB VRAM).
     paper_tex: Option<glow::Texture>,
     paper_key: Option<(u32, usize)>,
@@ -560,6 +714,7 @@ impl Renderer {
                 glow::Program,
                 glow::VertexArray,
                 glow::Buffer,
+                InstancedDabBatcher,
             ),
             String,
         > = (|| unsafe {
@@ -571,6 +726,7 @@ impl Renderer {
             let hover_prog = compile_program(&gl, HOVER_VS, HOVER_FS)?;
             let pred_prog = compile_program(&gl, PRED_VS, PRED_FS)?;
             let paper_prog = compile_program(&gl, PAPER_VS, PAPER_RELIEF_FS)?;
+            let dab_batcher = InstancedDabBatcher::new(&gl)?;
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
             gl.bind_vertex_array(Some(vao));
@@ -597,6 +753,7 @@ impl Renderer {
                 paper_prog,
                 vao,
                 vbo,
+                dab_batcher,
             ))
         })();
 
@@ -612,6 +769,7 @@ impl Renderer {
                 paper_prog,
                 vao,
                 vbo,
+                dab_batcher,
             )) => Ok(Self {
                 egl,
                 display,
@@ -627,6 +785,7 @@ impl Renderer {
                 hover_prog,
                 pred_prog,
                 paper_prog,
+                dab_batcher,
                 paper_tex: None,
                 paper_key: None,
                 fbo: None,
@@ -890,68 +1049,26 @@ impl Renderer {
             gl.clear_color(0.0, 0.0, 0.0, 0.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
             if !predicted.is_empty() {
-                gl.enable(glow::BLEND);
-                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
-                gl.use_program(Some(self.pred_prog));
-                gl.bind_vertex_array(Some(self.vao));
-                gl.active_texture(glow::TEXTURE0);
-                let loc_p_mvp = gl.get_uniform_location(self.pred_prog, "uMvp");
-                gl.uniform_matrix_4_f32_slice(loc_p_mvp.as_ref(), false, &mvp);
-                let loc_p_dab = gl.get_uniform_location(self.pred_prog, "uDab");
-                let loc_p_angle = gl.get_uniform_location(self.pred_prog, "uAngle");
-                let loc_p_color = gl.get_uniform_location(self.pred_prog, "uColor");
-                let loc_p_hard = gl.get_uniform_location(self.pred_prog, "uHardness");
-                let loc_p_op = gl.get_uniform_location(self.pred_prog, "uOpacity");
-                let loc_p_paper = gl.get_uniform_location(self.pred_prog, "uPaper");
-                let loc_p_scale = gl.get_uniform_location(self.pred_prog, "uPaperScale");
-                let loc_p_pangle = gl.get_uniform_location(self.pred_prog, "uPaperAngleDeg");
-                let loc_p_pinvert = gl.get_uniform_location(self.pred_prog, "uPaperInvert");
-                let loc_p_pcontrast = gl.get_uniform_location(self.pred_prog, "uPaperContrast");
-                let loc_p_pbright = gl.get_uniform_location(self.pred_prog, "uPaperBrightness");
-                let loc_p_genabled = gl.get_uniform_location(self.pred_prog, "uGrainEnabled");
-                let loc_p_gpen = gl.get_uniform_location(self.pred_prog, "uGrainPenetration");
-                let loc_p_gweight = gl.get_uniform_location(self.pred_prog, "uGrainPressureWeight");
-                let loc_p_dabp = gl.get_uniform_location(self.pred_prog, "uDabPressure");
                 let [pr, pg, pb, pa] = argb_to_rgba(predicted.color_argb);
-                gl.uniform_4_f32(
-                    loc_p_color.as_ref(),
-                    pr as f32 / 255.0,
-                    pg as f32 / 255.0,
-                    pb as f32 / 255.0,
-                    pa as f32 / 255.0,
-                );
-                gl.uniform_1_i32(loc_p_paper.as_ref(), 1);
-                gl.uniform_1_f32(loc_p_scale.as_ref(), paper_cfg.scale);
-                gl.uniform_1_f32(loc_p_pangle.as_ref(), paper_cfg.angle_deg);
-                gl.uniform_1_f32(
-                    loc_p_pinvert.as_ref(),
-                    if paper_cfg.invert { 1.0 } else { 0.0 },
-                );
-                gl.uniform_1_f32(loc_p_pcontrast.as_ref(), paper_cfg.contrast);
-                gl.uniform_1_f32(loc_p_pbright.as_ref(), paper_cfg.brightness);
-                gl.uniform_1_f32(
-                    loc_p_genabled.as_ref(),
-                    if paper_grain_on { 1.0 } else { 0.0 },
-                );
-                gl.uniform_1_f32(loc_p_gpen.as_ref(), paper_grain.grain_penetration);
-                gl.uniform_1_f32(loc_p_gweight.as_ref(), paper_grain.pressure_to_grain);
-                if let Some(pt) = paper_tex {
-                    gl.active_texture(glow::TEXTURE1);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(pt));
-                    gl.active_texture(glow::TEXTURE0);
-                }
+                let base_a = pa as f32 / 255.0;
+                let mut instances: Vec<[f32; DAB_INSTANCE_FLOATS]> = Vec::with_capacity(predicted.dabs.len());
                 for dab in &predicted.dabs {
                     let major = dab.radius.max(0.1);
                     let minor = (major * dab.aspect.clamp(0.05, 1.0)).max(0.05);
-                    gl.uniform_4_f32(loc_p_dab.as_ref(), dab.x, dab.y, major, minor);
-                    gl.uniform_1_f32(loc_p_angle.as_ref(), dab.angle_rad);
-                    gl.uniform_1_f32(loc_p_hard.as_ref(), dab.hardness);
-                    gl.uniform_1_f32(loc_p_op.as_ref(), dab.opacity);
-                    gl.uniform_1_f32(loc_p_dabp.as_ref(), dab.pressure);
-                    gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    let alpha = base_a * dab.opacity.clamp(0.0, 1.0);
+                    instances.push([
+                        dab.x,
+                        dab.y,
+                        major,
+                        minor,
+                        dab.angle_rad,
+                        (pr as f32 / 255.0) * alpha,
+                        (pg as f32 / 255.0) * alpha,
+                        (pb as f32 / 255.0) * alpha,
+                        alpha,
+                    ]);
                 }
-                gl.bind_texture(glow::TEXTURE_2D, None);
-                gl.active_texture(glow::TEXTURE0);
+                self.dab_batcher.draw(gl, &mvp, &instances, false);
                 gl.disable(glow::BLEND);
             }
 
@@ -1274,6 +1391,7 @@ impl Drop for Renderer {
             if let Some(tex) = self.paper_tex.take() {
                 gl.delete_texture(tex);
             }
+            self.dab_batcher.destroy(gl);
             gl.delete_program(self.paper_prog);
             gl.delete_program(self.hover_prog);
             gl.delete_program(self.pred_prog);

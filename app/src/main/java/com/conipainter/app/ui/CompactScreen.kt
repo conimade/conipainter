@@ -357,10 +357,11 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                         .clip(RoundedCornerShape(2.dp))
                         .background(Color(0x55FFFFFF))
                 )
-                BrushLibraryPanel(
+                BrushLibraryV07Panel(
                     controller = controller,
                     compact = true,
                     onClose = { ui.brushPanelOpen = false },
+                    onOpenStudio = { uuid -> ui.openBrushStudio(uuid) },
                     modifier = Modifier.weight(1f).fillMaxWidth()
                 )
             }
