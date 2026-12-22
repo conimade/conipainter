@@ -1,0 +1,130 @@
+# ConiPainter
+
+ConiPainter 是一款面向 Android 平板与手机的手绘/绘画应用：底层为高性能 **Rust 核心引擎**（稀疏瓦片存储、EGL/OpenGL ES 3.2 渲染、JNI 桥接），上层为 **Jetpack Compose** 原生界面，支持手机底部抽屉与平板常驻右侧面板两套布局。
+
+当前版本：**v0.4.0**（versionCode 4）。完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+
+---
+
+## 功能特性
+
+### 绘制与画笔
+- 画笔（含喷枪等 8 种预设）、橡皮、油漆桶填充、吸管取色与 **ColorDrop** 拖拽倒色。
+- 8 种内置参数化笔刷预设：圆头硬毛笔、2B 铅笔、针管 G 笔（勾线）、软边喷枪、平头马克笔、水彩渲染笔、硬边橡皮、软边橡皮；支持尺寸、不透明度、笔刷参数记忆与重置。
+- 笔刷/橡皮擦光栅化采用预乘 RGBA，支持压感、硬度、流量、湿边、颗粒、重叠加深与 DstOut 擦除。
+- 防抖稳定器（虚拟弹簧 + EMA），带实时波形预览。
+- 跨瓦片扫描线油漆桶：0–100% 容差、全部图层参考采样、3×3 抗锯齿边缘、瓦片快速路径。
+
+### 画布与视口
+- 2048×2048 新建画布，稀疏 256×256 瓦片存储；画布支持缩放、平移、360° 旋转与 90° 磁吸。
+- 放大镜取色器、移动端/平板自适应布局、深色专业绘画主题。
+
+### 图层系统（v0.4）
+- 最多 **30 个绘制图层**（另有锁定的背景纸层，可切换纯白/米白/灰/黑等底色）。
+- **13 种混合模式**：正常、正片叠底、滤色、叠加、柔光、强光、变暗、变亮、颜色减淡、颜色加深、差值、色相、饱和度；CPU 参考实现与 GLSL FBO 管线一致。
+- 混合模式下拉列表滚动即实时预览，点击外部取消并恢复原模式，确认后仅产生一步撤销记录。
+- **Alpha 锁定**（FR-402）：快捷胶囊开关或图层行双指右滑切换；蓝灰棋盘 + 蓝锁徽标 + 触觉/Toast 反馈；锁定后画笔、喷枪、油漆桶仅影响已有非透明像素，橡皮擦无效。
+- 长按拖拽手柄排序（浮动卡片 + 阴影 + 蓝色插入线，不可拖到背景层下方）。
+- 零拷贝 Arc 图层复制（Ctrl/Cmd 风格“副本”）、向下合并（烘焙精确视觉结果并重置为正常模式）、合并可见（排除背景且保留隐藏层）、清空图层。
+- 内容自适应缩略图：按内容紧致裁剪居中并 4×4 超采样生成，笔画/填充后异步刷新。
+- 绘制与图层结构操作共享 **20 步撤销/重做历史**。
+
+### 工程、存储与导出
+- 工程格式 `.coniproj`：v2 在 v1 基础上持久化混合模式与 Alpha 锁定；兼容读取 v0.2/v0.3 的 v1 工程以及旧版 v0.1 “CONI” 工程（自动无损迁移，原文件不删除）。
+- 自动保存（防抖）+ 原子写入（`.tmp` → `fsync` → 原子重命名覆盖），应用被杀后可恢复上次画布。
+- 画廊管理（重命名、复制、删除、导入/导出）。
+- PNG 导出、Adobe PSD（8BPS v1，8-bit RGB/RGBA，原始与 PackBits RLE 图层）导入与分图层导出到系统 Downloads。
+- 低内存时修剪撤销栈并释放 GPU 瓦片缓存；后台时同步刷盘自动保存。
+
+---
+
+## 技术架构
+
+```
+conipainter/
+├── core/                 # Rust 核心引擎（rlib + cdylib：libconipainter_core.so）
+│   ├── src/
+│   │   ├── blend.rs      # 13 种混合模式 CPU 参考实现
+│   │   ├── brush.rs      # 笔刷光栅化与工具定义
+│   │   ├── brush_preset.rs
+│   │   ├── document.rs   # 文档模型、图层/混合/合并/缩略图、合成
+│   │   ├── engine.rs     # 引擎线程与命令队列、UI 状态快照
+│   │   ├── flood_fill.rs # 扫描线填充与容差/全层采样
+│   │   ├── history.rs    # 基于 Arc COW 的撤销/重做
+│   │   ├── jni_bridge.rs # Android JNI 导出（仅 Android 目标）
+│   │   ├── layer.rs      # Layer / BlendMode
+│   │   ├── project.rs    # 旧版 v0.1 "CONI" 工程 + PNG 导出 + 原子写入
+│   │   ├── project_v2.rs # ".coniproj" v1/v2 工程读写与旧版迁移
+│   │   ├── psd.rs        # PSD 导入/分图层导出
+│   │   ├── renderer.rs   # EGL/OpenGL ES 3.2 渲染器（仅 Android 目标）
+│   │   ├── stabilizer.rs # 防抖
+│   │   ├── tile.rs       # 256×256 预乘 RGBA 瓦片
+│   │   └── viewport.rs   # 缩放/平移/旋转视口
+│   └── examples/         # 离线工具示例
+├── app/                  # Android Compose 应用
+│   └── src/main/java/com/conipainter/app/
+│       ├── MainActivity.kt
+│       ├── engine/       # JNI 封装、EngineController、ProjectStore、GalleryExport
+│       └── ui/           # 手机 CompactScreen、平板 TabletScreen、Controls、ColorPicker 等
+├── scripts/build-rust.ps1 # 使用 NDK 交叉编译 Rust 核心并复制到 jniLibs
+├── docs/                 # 架构与工程格式补充文档
+├── CHANGELOG.md
+└── AGENTS.md             # 项目数据安全开发规范
+```
+
+更详细的模块职责、渲染管线与线程模型见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；工程文件二进制布局与兼容性策略见 [docs/PROJECT_FORMAT.md](docs/PROJECT_FORMAT.md)。
+
+---
+
+## 构建与运行
+
+### 环境要求
+- Android SDK（compileSdk 36）与 Android NDK（脚本会自动查找 `ANDROID_NDK_HOME` 或 `%ANDROID_HOME%\ndk` 下最新版本）
+- JDK 17、Gradle（使用仓库自带 wrapper）
+- Rust 工具链（stable）并安装 Android 目标：
+  ```powershell
+  rustup target add aarch64-linux-android
+  ```
+- 默认仅构建 `arm64-v8a`，minSdk 29，targetSdk 35
+
+### 构建 APK
+Gradle 的 `preBuild` 会自动调用 `scripts/build-rust.ps1` 编译 Rust release 库并复制到 `app/src/main/jniLibs/arm64-v8a/`：
+
+```powershell
+.\gradlew.bat assembleDebug
+```
+
+产物位于 `app/build/outputs/apk/debug/app-debug.apk`。安装到连接的设备：
+
+```powershell
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+### 运行核心测试
+Rust 单元/集成测试不依赖 Android 设备（渲染器/JNI 仅在 Android 目标编译）：
+
+```powershell
+cargo test --manifest-path core/Cargo.toml
+```
+
+测试覆盖：瓦片 COW 与撤销重做、笔刷预设/防抖/视口、油漆桶、PSD 导入导出、旧版工程迁移与原子写入、v0.4 的 13 种混合模式误差 ≤±1 校验、Alpha 锁定、30 层限制、复制/合并/排序/清空、缩略图裁剪居中、`.coniproj` v1/v2 读写。
+
+---
+
+## 数据安全规范
+
+本项目将用户工程数据安全置于最高优先级，详细规则见 [AGENTS.md](AGENTS.md)，实现要点：
+
+- 工程/配置文件只通过“临时文件 → 刷盘 `fsync` → 原子重命名”写入，绝不直接覆盖原文件。
+- 工程格式变更必须提供无损迁移，禁止破坏性清空/重建；旧版 `CONI` 工程通过只读解析后另存为新工程，原始文件保持不动。
+- 删除操作默认在业务层留有余地；测试全部使用临时目录，不触碰真实用户数据。
+
+---
+
+## 已知限制
+- 当前仅提供 `arm64-v8a` 原生库。
+- 新建画布固定 2048×2048（分层 PSD 导出与 PNG 导出支持尺寸处理）。
+- 图层上限 30、撤销步数上限 20（低内存时会进一步压缩撤销栈）。
+
+## 许可证
+仓库暂未附带开源许可证文件；如需使用请先联系仓库所有者。
