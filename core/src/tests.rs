@@ -2,6 +2,7 @@ use crate::brush::{diameter_for, pressure_factor, StrokePoint, Tool};
 use crate::document::{Document, MAX_DRAW_LAYERS, PAPER_CREAM, PAPER_WHITE};
 use crate::history::MAX_UNDO_STEPS;
 use crate::project;
+use crate::project_v2;
 use crate::viewport::{Viewport, MAX_ZOOM, MIN_ZOOM};
 use std::sync::Arc;
 
@@ -420,4 +421,211 @@ fn stroke_opacity_is_applied_once_per_stroke() {
     // Undo restores the exact pre-eraser pixels.
     assert!(doc.undo());
     assert_eq!(check(&doc, 200, 140), [192, 0, 0, 192]);
+}
+
+#[test]
+fn viewport_rotation_inverse_and_snapping() {
+    use crate::viewport::{SNAP_THRESHOLD_DEG, Viewport};
+    let mut vp = Viewport::default();
+    vp.set_size(1080.0, 2340.0, 2048, 2048);
+    let rot = 32.0f32.to_radians();
+    let snapped = vp.set_transform_full(2.0, rot, 120.0, -80.0, 2048, 2048);
+    assert!(!snapped);
+    assert!((vp.rotation - rot).abs() < 1e-6);
+
+    // Canvas centre always maps to view centre + pan, independent of rotation.
+    let (cx, cy) = vp.canvas_to_screen(1024.0, 1024.0, 2048, 2048);
+    assert!((cx - (540.0 + 120.0)).abs() < 1e-3);
+    assert!((cy - (1170.0 - 80.0)).abs() < 1e-3);
+
+    // screen <-> canvas roundtrip under rotation + zoom + pan.
+    for (sx, sy) in [(10.0, 20.0), (540.0, 1170.0), (1000.0, 2200.0)] {
+        let (x, y) = vp.screen_to_canvas(sx, sy, 2048, 2048);
+        let (bx, by) = vp.canvas_to_screen(x, y, 2048, 2048);
+        assert!((bx - sx).abs() < 1e-2, "x {} vs {}", bx, sx);
+        assert!((by - sy).abs() < 1e-2, "y {} vs {}", by, sy);
+    }
+
+    // 90-degree magnetic snapping within 2.5 degrees.
+    let mut vp2 = Viewport::default();
+    vp2.set_size(1080.0, 2340.0, 2048, 2048);
+    let near90 = (90.0 - SNAP_THRESHOLD_DEG + 0.5).to_radians();
+    assert!(vp2.set_transform_full(1.0, near90, 0.0, 0.0, 2048, 2048));
+    assert!((vp2.rotation_deg() - 90.0).abs() < 1e-4);
+    let free = 45.0f32.to_radians();
+    assert!(!vp2.set_transform_full(1.0, free, 0.0, 0.0, 2048, 2048));
+    assert!((vp2.rotation_deg() - 45.0).abs() < 1e-4);
+
+    // Quick Pinch reset: rotation 0, centered, fit with 8% margin.
+    vp2.reset_to_fit();
+    assert_eq!(vp2.rotation, 0.0);
+    assert_eq!(vp2.zoom, 1.0);
+    assert_eq!(vp2.pan_x, 0.0);
+    assert_eq!(vp2.pan_y, 0.0);
+    let eff = vp2.eff_scale(2048, 2048);
+    assert!((2048.0 * eff - 1080.0 * 0.84).abs() < 0.01);
+
+    // MVP keeps the rotated canvas centre at NDC origin.
+    vp2.set_transform_full(1.0, 90.0f32.to_radians(), 0.0, 0.0, 2048, 2048);
+    let m = vp2.mvp(2048, 2048);
+    let c = m * glam::Vec4::new(1024.0, 1024.0, 0.0, 1.0);
+    assert!(c.x.abs() < 1e-4 && c.y.abs() < 1e-4);
+}
+
+#[test]
+fn stabilizer_passthrough_lag_and_tail_convergence() {
+    use crate::stabilizer::StrokeStabilizer;
+    use glam::Vec2;
+
+    // Level 0: exact passthrough.
+    let mut st = StrokeStabilizer::new();
+    st.set_level(0.0);
+    let _ = st.begin(Vec2::new(10.0, 10.0), 1.0);
+    let (p, _) = st.filter(Vec2::new(50.0, 50.0), 1.0);
+    assert!((p - Vec2::new(50.0, 50.0)).length() < 1e-6);
+    let tail = st.finish(Vec2::new(60.0, 60.0), 1.0);
+    assert_eq!(tail.len(), 1);
+    assert!((tail[0].0 - Vec2::new(60.0, 60.0)).length() < 1e-6);
+
+    // 100%: virtual spring drags behind the finger but converges on pen-up.
+    let mut st = StrokeStabilizer::new();
+    st.set_level(1.0);
+    let _ = st.begin(Vec2::new(0.0, 0.0), 1.0);
+    let mut pos = Vec2::ZERO;
+    for i in 1..=30 {
+        let (p, _) = st.filter(Vec2::new(i as f32 * 10.0, 0.0), 1.0);
+        pos = p;
+    }
+    assert!(pos.x < 300.0, "stabilized position should lag, got {}", pos.x);
+    assert!(pos.x > 0.0);
+    let end = Vec2::new(300.0, 0.0);
+    let tail = st.finish(end, 1.0);
+    assert!(tail.len() <= 7 && !tail.is_empty());
+    assert!((tail.last().unwrap().0 - end).length() < 1e-6);
+
+    // Pressure is smoothed but stays within [0, 1].
+    st.set_level(0.5);
+    let _ = st.begin(Vec2::ZERO, 0.2);
+    let (_, pr) = st.filter(Vec2::new(1.0, 0.0), 0.9);
+    assert!(pr > 0.2 && pr < 0.9);
+}
+
+#[test]
+fn project_v2_roundtrip_thumbnail_and_rename() {
+    use crate::project_v2::ProjectSnapshot;
+    let mut doc = Document::new_with_dpi(1024, 768, PAPER_WHITE, 150);
+    doc.stabilizer_level = 0.45;
+    dab_doc(&mut doc, 300.0, 300.0);
+    let layer2 = doc.add_layer().unwrap();
+    dab_doc(&mut doc, 700.0, 500.0);
+    doc.set_layer_opacity(layer2, 0.6);
+
+    let dir = std::env::temp_dir().join(format!("coni_v2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("art.coniproj");
+    let snap = ProjectSnapshot::from_document(&doc, "角色线稿 01", 12345);
+    project_v2::save_snapshot(&path, &snap).unwrap();
+    assert!(!dir.join("art.coniproj.tmp").exists());
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(&bytes[0..8], b"CONIPROJ");
+    assert_eq!(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 1);
+
+    let thumb = project_v2::read_thumbnail(&path).unwrap();
+    assert!(thumb.len() > 100);
+    assert_eq!(&thumb[0..2], &[0xFF, 0xD8], "JPEG SOI");
+    assert_eq!(&thumb[thumb.len() - 2..], &[0xFF, 0xD9], "JPEG EOI");
+
+    let meta = project_v2::read_project_meta(&path).unwrap();
+    assert_eq!(meta.name, "角色线稿 01");
+    assert_eq!((meta.width, meta.height, meta.dpi), (1024, 768, 150));
+    assert_eq!(meta.draw_layer_count(), 2);
+    assert!((meta.stabilizer_level - 0.45).abs() < 1e-5);
+
+    let (loaded, meta2) = project_v2::load_document(&path).unwrap();
+    assert_eq!(meta2.name, "角色线稿 01");
+    assert_eq!(loaded.dpi, 150);
+    assert!((loaded.stabilizer_level - 0.45).abs() < 1e-5);
+    assert_eq!(loaded.layers.len(), doc.layers.len());
+    for (a, b) in doc.layers.iter().zip(loaded.layers.iter()) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.tiles.len(), b.tiles.len());
+        for (coord, arc) in &a.tiles {
+            assert_eq!(&arc.pixels[..], &b.tiles[coord].pixels[..]);
+        }
+    }
+    assert_eq!(doc.composite_rgba(), loaded.composite_rgba());
+
+    // Rename rewrites only metadata and keeps tiles intact.
+    project_v2::rename_project(&path, "场景速涂").unwrap();
+    let (again, meta3) = project_v2::load_document(&path).unwrap();
+    assert_eq!(meta3.name, "场景速涂");
+    assert_eq!(again.composite_rgba(), loaded.composite_rgba());
+
+    // Duplicate keeps pixels and gets a fresh name/timestamp.
+    let copy = dir.join("copy.coniproj");
+    project_v2::duplicate_project(&path, &copy, "场景速涂 副本").unwrap();
+    let (dup, meta4) = project_v2::load_document(&copy).unwrap();
+    assert_eq!(meta4.name, "场景速涂 副本");
+    assert_eq!(dup.composite_rgba(), loaded.composite_rgba());
+
+    // Corrupt/truncated files must fail without panicking.
+    let bad = dir.join("bad.coniproj");
+    std::fs::write(&bad, b"CONIPROJ\x01\x00\x00\x00").unwrap();
+    assert!(project_v2::load_document(&bad).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn eyedropper_3x3_canvas_sampling() {
+    let mut doc = Document::new(512, 512, PAPER_WHITE);
+    let p = StrokePoint { x: 100.0, y: 100.0, pressure: 1.0 };
+    doc.begin_stroke(Tool::Brush, 80.0, 1.0, 0xFFFF0000, p).unwrap();
+    doc.end_stroke().unwrap();
+    let red = doc.sample_canvas_argb(100, 100).unwrap();
+    assert_eq!((red >> 16) & 0xFF, 255);
+    assert_eq!((red >> 8) & 0xFF, 0);
+    assert_eq!(red & 0xFF, 0);
+    assert_eq!(red >> 24, 255);
+
+    // Paper area is white and the outside of the canvas returns None.
+    let white = doc.sample_canvas_argb(400, 400).unwrap();
+    assert_eq!(white, 0xFFFFFFFF);
+    assert!(doc.sample_canvas_argb(-1, 10).is_none());
+    assert!(doc.sample_canvas_argb(512, 10).is_none());
+
+    // 50% layer opacity halves the red channel over white paper.
+    let layer = doc.active_layer_id;
+    doc.set_layer_opacity(layer, 0.5);
+    let half = doc.sample_canvas_argb(100, 100).unwrap();
+    let r = (half >> 16) & 0xFF;
+    assert!((r as i32 - 255).abs() <= 1);
+    let g = (half >> 8) & 0xFF;
+    assert!((g as i32 - 128).abs() <= 2, "g={}", g);
+}
+
+#[test]
+fn legacy_v01_autosave_migration_is_non_destructive() {
+    let dir = std::env::temp_dir().join(format!("coni_migrate_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let legacy = dir.join("autosave.coniproj");
+    let mut doc = Document::new(1024, 1024, PAPER_CREAM);
+    dab_doc(&mut doc, 200.0, 200.0);
+    project::save_project(&legacy, &doc).unwrap();
+    let legacy_bytes = std::fs::read(&legacy).unwrap();
+
+    let created = project_v2::migrate_legacy_autosave(&dir).unwrap().expect("migrated");
+    assert!(created.exists());
+    assert!(legacy.exists(), "legacy autosave must never be deleted");
+    assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
+    let (loaded, meta) = project_v2::load_document(&created).unwrap();
+    assert_eq!(loaded.width, 1024);
+    assert_eq!(meta.name, "v0.1 自动保存作品");
+    assert_eq!(loaded.composite_rgba(), doc.composite_rgba());
+
+    // The marker prevents duplicate imports on later launches.
+    assert!(project_v2::migrate_legacy_autosave(&dir).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }

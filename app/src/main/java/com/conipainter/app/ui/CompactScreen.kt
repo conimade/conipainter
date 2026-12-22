@@ -21,7 +21,10 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.Colorize
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FormatColorReset
 import androidx.compose.material.icons.rounded.Layers
@@ -37,6 +40,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.conipainter.app.engine.EngineController
@@ -54,7 +58,8 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
     ui: PainterUiState,
     recentColors: List<Int>,
     onColorBallClick: () -> Unit,
-    onColorPopupClosed: () -> Unit
+    onColorPopupClosed: () -> Unit,
+    onBackToGallery: () -> Unit
 ) {
     val state = controller.state
     val context = LocalContext.current
@@ -74,29 +79,38 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 .fillMaxWidth()
                 .statusBarsPadding()
                 .height(48.dp)
-                .padding(start = 12.dp, end = 8.dp),
+                .padding(start = 2.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            BarIconButton(Icons.Rounded.ArrowBack, "返回画廊", onBackToGallery)
             Text(
-                "ConiPainter",
+                state.projectName.ifBlank { "未命名作品" },
                 color = CpColors.TextPrimary,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.2.sp,
-                maxLines = 1
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f).padding(start = 2.dp, end = 4.dp)
             )
-            Spacer(Modifier.weight(1f))
             BarIconButton(Icons.Rounded.Undo, "撤销", { controller.undo() }, enabled = state.canUndo)
             BarIconButton(Icons.Rounded.Redo, "重做", { controller.redo() }, enabled = state.canRedo)
             Spacer(Modifier.width(2.dp))
+            PillButton(
+                Icons.Rounded.AutoFixHigh,
+                "防抖",
+                { ui.stabilizerPanelOpen = !ui.stabilizerPanelOpen },
+                active = ui.stabilizerPanelOpen,
+                accent = CpColors.Rose
+            )
+            Spacer(Modifier.width(6.dp))
             PillButton(
                 Icons.Rounded.Layers,
                 "图层",
                 { ui.layerPanelOpen = !ui.layerPanelOpen },
                 active = ui.layerPanelOpen
             )
-            Spacer(Modifier.width(6.dp))
-            PillButton(
+            Spacer(Modifier.width(4.dp))
+            BarIconButton(
                 Icons.Rounded.FileDownload,
                 "导出",
                 { ui.startExport(context, scope) },
@@ -104,6 +118,17 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             )
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
+    }
+
+    // ------------------------------------------------ stabilizer floating panel (FR-205)
+    if (ui.stabilizerPanelOpen) {
+        StabilizerPanel(
+            ui = ui,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(start = 10.dp, top = 56.dp)
+        )
     }
 
     // ------------------------------------------------ left-edge quick sliders
@@ -186,16 +211,30 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             ToolToggle(
                 Icons.Rounded.Brush,
                 "画笔",
-                selected = state.tool == 0,
-                onClick = { controller.setTool(0) },
+                selected = state.tool == 0 && !ui.eyedropperMode,
+                onClick = {
+                    ui.eyedropperMode = false
+                    controller.setTool(0)
+                },
                 modifier = Modifier.weight(1f)
             )
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(8.dp))
             ToolToggle(
                 Icons.Rounded.FormatColorReset,
                 "橡皮擦",
-                selected = state.tool == 1,
-                onClick = { controller.setTool(1) },
+                selected = state.tool == 1 && !ui.eyedropperMode,
+                onClick = {
+                    ui.eyedropperMode = false
+                    controller.setTool(1)
+                },
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            ToolToggle(
+                Icons.Rounded.Colorize,
+                "吸管",
+                selected = ui.eyedropperMode,
+                onClick = { ui.toggleEyedropper() },
                 modifier = Modifier.weight(1f)
             )
         }

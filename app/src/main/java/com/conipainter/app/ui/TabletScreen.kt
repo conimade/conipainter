@@ -26,9 +26,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Brush
+import androidx.compose.material.icons.rounded.Colorize
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FormatColorReset
 import androidx.compose.material.icons.rounded.Layers
@@ -48,6 +51,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.conipainter.app.engine.EngineController
@@ -64,7 +68,8 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
     ui: PainterUiState,
     recentColors: List<Int>,
     onColorBallClick: () -> Unit,
-    onColorPopupClosed: () -> Unit
+    onColorPopupClosed: () -> Unit,
+    onBackToGallery: () -> Unit
 ) {
     val state = controller.state
     val context = LocalContext.current
@@ -85,9 +90,17 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        ToolRailButton(Icons.Rounded.Brush, "画笔", state.tool == 0) { controller.setTool(0) }
+        ToolRailButton(Icons.Rounded.Brush, "画笔", state.tool == 0 && !ui.eyedropperMode) {
+            ui.eyedropperMode = false
+            controller.setTool(0)
+        }
         Spacer(Modifier.height(4.dp))
-        ToolRailButton(Icons.Rounded.FormatColorReset, "橡皮", state.tool == 1) { controller.setTool(1) }
+        ToolRailButton(Icons.Rounded.FormatColorReset, "橡皮", state.tool == 1 && !ui.eyedropperMode) {
+            ui.eyedropperMode = false
+            controller.setTool(1)
+        }
+        Spacer(Modifier.height(4.dp))
+        ToolRailButton(Icons.Rounded.Colorize, "吸管", ui.eyedropperMode) { ui.toggleEyedropper() }
         Spacer(Modifier.height(6.dp))
         Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
         Spacer(Modifier.height(6.dp))
@@ -119,6 +132,21 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
             onDragStart = { ui.beginSlider(ActiveSlider.Opacity) },
             onValueChange = { ui.dragOpacity(it) },
             onDragEnd = { ui.endSlider() },
+            modifier = Modifier.fillMaxWidth().weight(1f)
+        )
+        Spacer(Modifier.height(6.dp))
+        Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
+        Spacer(Modifier.height(6.dp))
+        VerticalParamSlider(
+            label = "防抖",
+            valueText = "${(ui.stabilizerDisplay * 100f).roundToInt()}%",
+            value = ui.stabilizerDisplay,
+            range = 0f..1f,
+            active = ui.stabilizerDragging,
+            accent = CpColors.Rose,
+            onDragStart = { ui.beginStabilizer() },
+            onValueChange = { ui.dragStabilizer(it) },
+            onDragEnd = { ui.endStabilizer() },
             modifier = Modifier.fillMaxWidth().weight(1f)
         )
         Spacer(Modifier.height(6.dp))
@@ -177,7 +205,7 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
         Modifier
             .align(Alignment.TopCenter)
             .fillMaxWidth()
-            .background(CpColors.Panel)
+            .background(CpColors.PanelSolid)
             .blockCanvasTouches()
     ) {
         Row(
@@ -188,13 +216,17 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                 .padding(start = 14.dp, end = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            BarIconButton(Icons.Rounded.ArrowBack, "返回画廊", onBackToGallery)
+            Spacer(Modifier.width(2.dp))
             Text(
-                "ConiPainter",
+                state.projectName.ifBlank { "ConiPainter" },
                 color = CpColors.TextPrimary,
-                fontSize = 17.sp,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 0.2.sp,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 220.dp)
             )
             Spacer(Modifier.weight(1f))
             PillButton(
@@ -206,17 +238,18 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
             Spacer(Modifier.width(10.dp))
             BarIconButton(Icons.Rounded.Undo, "撤销", { controller.undo() }, enabled = state.canUndo)
             BarIconButton(Icons.Rounded.Redo, "重做", { controller.redo() }, enabled = state.canRedo)
-            Spacer(Modifier.width(18.dp))
+            Spacer(Modifier.width(14.dp))
             val zoomPct = (state.zoom * 100f).roundToInt()
+            val rotDeg = (((state.rotationDeg % 360f) + 360f) % 360f).roundToInt() % 360
             Text(
-                "画布缩放比例: $zoomPct%",
+                "缩放:$zoomPct% 旋转:$rotDeg°",
                 color = CpColors.TextSecondary,
                 fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace,
                 maxLines = 1
             )
-            Spacer(Modifier.width(10.dp))
-            PillButton(Icons.Rounded.Refresh, "复位", { controller.resetViewport() })
+            Spacer(Modifier.width(8.dp))
+            PillButton(Icons.Rounded.Refresh, "回正", { controller.resetViewportFit() })
         }
         Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
     }

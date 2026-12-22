@@ -160,7 +160,9 @@ impl ProjectFileV1 {
         Ok(Document::from_loaded(
             width,
             height,
+            72,
             bg_color,
+            0.0,
             layers,
             active_layer_id,
             next_layer_id,

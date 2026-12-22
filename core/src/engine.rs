@@ -1,22 +1,25 @@
 use crate::brush::{StrokePoint, Tool};
 use crate::document::{Document, MAX_DRAW_LAYERS};
-use crate::project::{self, ProjectFileV1};
+use crate::project;
+use crate::project_v2::{self, ProjectMeta, ProjectSnapshot};
+use crate::stabilizer::StrokeStabilizer;
 use crate::tile::TileCoord;
 use crate::viewport::Viewport;
 #[cfg(target_os = "android")]
 use crate::renderer::Renderer;
 use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
+use glam::Vec2;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashSet;
 #[cfg(target_os = "android")]
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const AUTOSAVE_DEBOUNCE: Duration = Duration::from_secs(2);
-const AUTOSAVE_FILE: &str = "autosave.coniproj";
+const SAVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub enum EngineCmd {
     SurfaceCreated { window: usize },
@@ -25,7 +28,11 @@ pub enum EngineCmd {
     Vsync,
     Touch { action: u8, x: f32, y: f32, pressure: f32, timestamp_ms: u64 },
     UpdateViewport { zoom: f32, pan_x: f32, pan_y: f32 },
+    UpdateViewportFull { zoom: f32, rotation: f32, pan_x: f32, pan_y: f32 },
     ResetViewport,
+    ResetViewportFit,
+    SetStabilizerLevel(f32),
+    SampleColor { x: f32, y: f32, reply: Sender<i32> },
     SetToolType(u8),
     SetBrushParams { size: f32, opacity: f32, argb: u32 },
     AddLayer { reply: Sender<i32> },
@@ -45,13 +52,14 @@ pub enum EngineCmd {
     TrimMemory { level: i32 },
     QueryState { reply: Sender<String> },
     AutosaveFinished(Result<(), String>),
+    CloseProject { reply: Sender<()> },
     Shutdown { reply: Sender<()> },
 }
 
 enum SaverMsg {
     Save {
         path: PathBuf,
-        project: ProjectFileV1,
+        snapshot: ProjectSnapshot,
         notify: bool,
         reply: Option<Sender<Result<(), String>>>,
     },
@@ -67,9 +75,10 @@ static ENGINE: Mutex<Option<EngineHandle>> = Mutex::new(None);
 static STORAGE_DIR: Mutex<Option<String>> = Mutex::new(None);
 
 struct EngineConfig {
-    width: u32,
-    height: u32,
-    bg_color: u32,
+    doc: Document,
+    project_path: Option<PathBuf>,
+    project_name: String,
+    created_at_ms: i64,
     storage_dir: Option<String>,
 }
 
@@ -77,13 +86,33 @@ pub fn set_storage_dir(dir: String) {
     *STORAGE_DIR.lock() = Some(dir);
 }
 
+pub fn storage_dir() -> Option<PathBuf> {
+    STORAGE_DIR.lock().clone().map(PathBuf::from)
+}
+
+/// Legacy entry point kept for the v0.1 JNI contract.
 pub fn start_engine(width: i32, height: i32, bg_color: u32) {
+    let doc = Document::new(
+        width.clamp(64, 4096) as u32,
+        height.clamp(64, 4096) as u32,
+        bg_color,
+    );
+    start_engine_with_doc(doc, None, "未命名作品".to_string(), project_v2::now_ms());
+}
+
+pub fn start_engine_with_doc(
+    doc: Document,
+    project_path: Option<PathBuf>,
+    project_name: String,
+    created_at_ms: i64,
+) {
     shutdown_engine();
     let storage_dir = STORAGE_DIR.lock().clone();
     let config = EngineConfig {
-        width: width.clamp(64, 4096) as u32,
-        height: height.clamp(64, 4096) as u32,
-        bg_color,
+        doc,
+        project_path,
+        project_name,
+        created_at_ms,
         storage_dir,
     };
     let (tx, rx) = unbounded::<EngineCmd>();
@@ -101,7 +130,7 @@ pub fn shutdown_engine() {
     if let Some(mut handle) = handle {
         let (reply_tx, reply_rx) = crossbeam_channel::bounded::<()>(1);
         if handle.tx.send(EngineCmd::Shutdown { reply: reply_tx }).is_ok() {
-            let _ = reply_rx.recv_timeout(Duration::from_secs(5));
+            let _ = reply_rx.recv_timeout(Duration::from_secs(20));
         }
         if let Some(join) = handle.join.take() {
             let _ = join.join();
@@ -122,7 +151,11 @@ pub fn send_sync<T>(build: impl FnOnce(Sender<T>) -> EngineCmd) -> Option<T> {
     let tx = { ENGINE.lock().as_ref().map(|h| h.tx.clone()) }?;
     let (reply_tx, reply_rx) = crossbeam_channel::bounded::<T>(1);
     tx.send(build(reply_tx)).ok()?;
-    reply_rx.recv_timeout(Duration::from_secs(8)).ok()
+    reply_rx.recv_timeout(SAVE_TIMEOUT).ok()
+}
+
+pub fn is_running() -> bool {
+    ENGINE.lock().is_some()
 }
 
 #[derive(Serialize, Clone)]
@@ -151,6 +184,7 @@ struct LayerUi {
 struct UiSnapshot {
     canvas_width: u32,
     canvas_height: u32,
+    dpi: u32,
     tool: u8,
     brush_size: f32,
     brush_opacity: f32,
@@ -167,11 +201,15 @@ struct UiSnapshot {
     undo_depth: usize,
     redo_depth: usize,
     zoom: f32,
+    rotation_deg: f32,
+    stabilizer_level: f32,
     eff_scale: f32,
     pan_x: f32,
     pan_y: f32,
     view_w: f32,
     view_h: f32,
+    project_name: String,
+    project_path: String,
     saved_seq: u64,
     last_save_ok: bool,
     messages: Vec<UiMessage>,
@@ -188,10 +226,18 @@ struct EngineState {
     eraser_size: f32,
     eraser_opacity: f32,
     color_argb: u32,
+    stabilizer: StrokeStabilizer,
+    project_path: Option<PathBuf>,
+    project_name: String,
+    project_created_at: i64,
     #[cfg(target_os = "android")]
     renderer: Option<Renderer>,
     dirty_tiles: HashSet<(u32, TileCoord)>,
     paint_dirty: bool,
+    /// Extra frames still to present after a surface resize/create: the
+    /// first swap right after the window geometry changes can be dropped by
+    /// the compositor, leaving a black viewport until the next user input.
+    force_paint_frames: u8,
     storage_dir: Option<PathBuf>,
     autosave_due: Option<Instant>,
     layer_opacity_gesture: Option<(u32, f32)>,
@@ -217,13 +263,17 @@ impl EngineState {
     }
 
     fn schedule_autosave(&mut self) {
-        if self.storage_dir.is_some() {
+        if self.project_path.is_some() {
             self.autosave_due = Some(Instant::now() + AUTOSAVE_DEBOUNCE);
         }
     }
 
     fn autosave_path(&self) -> Option<PathBuf> {
-        self.storage_dir.as_ref().map(|d| d.join(AUTOSAVE_FILE))
+        self.project_path.clone()
+    }
+
+    fn snapshot(&self) -> ProjectSnapshot {
+        ProjectSnapshot::from_document(&self.doc, &self.project_name, self.project_created_at)
     }
 
     fn check_autosave(&mut self) {
@@ -231,10 +281,10 @@ impl EngineState {
             if Instant::now() >= due {
                 self.autosave_due = None;
                 if let Some(path) = self.autosave_path() {
-                    let project = ProjectFileV1::from_document(&self.doc);
+                    let snapshot = self.snapshot();
                     let _ = self.saver_tx.send(SaverMsg::Save {
                         path,
-                        project,
+                        snapshot,
                         notify: true,
                         reply: None,
                     });
@@ -245,25 +295,22 @@ impl EngineState {
 
     /// Queues a save on the saver thread and waits for it (ordering with
     /// pending autosave jobs is preserved by the single saver queue).
-    fn flush_autosave_sync(&mut self) -> bool {
-        let Some(path) = self.autosave_path() else {
-            return false;
-        };
-        let project = ProjectFileV1::from_document(&self.doc);
+    fn save_sync(&mut self, path: PathBuf, notify: bool) -> bool {
+        let snapshot = self.snapshot();
         let (reply_tx, reply_rx) = crossbeam_channel::bounded::<Result<(), String>>(1);
         if self
             .saver_tx
             .send(SaverMsg::Save {
                 path,
-                project,
-                notify: false,
+                snapshot,
+                notify,
                 reply: Some(reply_tx),
             })
             .is_err()
         {
             return false;
         }
-        match reply_rx.recv_timeout(Duration::from_secs(4)) {
+        match reply_rx.recv_timeout(SAVE_TIMEOUT) {
             Ok(Ok(())) => {
                 self.saved_seq += 1;
                 self.last_save_ok = true;
@@ -272,11 +319,18 @@ impl EngineState {
             }
             Ok(Err(e)) => {
                 self.last_save_ok = false;
-                self.push_message(format!("自动保存失败: {}", e));
+                self.push_message(format!("保存失败: {}", e));
                 false
             }
             Err(_) => false,
         }
+    }
+
+    fn flush_autosave_sync(&mut self) -> bool {
+        let Some(path) = self.autosave_path() else {
+            return true;
+        };
+        self.save_sync(path, false)
     }
 
     fn invalidate_gpu(&mut self) {
@@ -324,6 +378,7 @@ impl EngineState {
         let snapshot = UiSnapshot {
             canvas_width: self.doc.width,
             canvas_height: self.doc.height,
+            dpi: self.doc.dpi,
             tool: self.tool as u8,
             brush_size: self.brush_size,
             brush_opacity: self.brush_opacity,
@@ -339,11 +394,19 @@ impl EngineState {
             undo_depth: self.doc.history.undo_depth(),
             redo_depth: self.doc.history.redo_depth(),
             zoom: self.viewport.zoom,
+            rotation_deg: self.viewport.rotation_deg(),
+            stabilizer_level: self.doc.stabilizer_level,
             eff_scale: self.viewport.eff_scale(self.doc.width, self.doc.height),
             pan_x: self.viewport.pan_x,
             pan_y: self.viewport.pan_y,
             view_w: self.viewport.view_w,
             view_h: self.viewport.view_h,
+            project_name: self.project_name.clone(),
+            project_path: self
+                .project_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
             saved_seq: self.saved_seq,
             last_save_ok: self.last_save_ok,
             messages: self.messages[start..].to_vec(),
@@ -353,36 +416,58 @@ impl EngineState {
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
     }
 
-    fn handle_touch(&mut self, action: u8, x: f32, y: f32, pressure: f32, _ts: u64) {
+    fn stroke_point(&self, x: f32, y: f32, pressure: f32) -> StrokePoint {
         let (cx, cy) = self
             .viewport
             .screen_to_canvas(x, y, self.doc.width, self.doc.height);
-        let pressure = if pressure.is_finite() {
-            pressure.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let point = StrokePoint { x: cx, y: cy, pressure };
+        StrokePoint {
+            x: cx,
+            y: cy,
+            pressure: if pressure.is_finite() {
+                pressure.clamp(0.0, 1.0)
+            } else {
+                1.0
+            },
+        }
+    }
+
+    fn mark_tiles(&mut self, layer_id: u32, tiles: Vec<TileCoord>) {
+        if tiles.is_empty() {
+            return;
+        }
+        for coord in tiles {
+            self.dirty_tiles.insert((layer_id, coord));
+        }
+        self.paint_dirty = true;
+    }
+
+    fn handle_touch(&mut self, action: u8, x: f32, y: f32, pressure: f32, _ts: u64) {
+        let point = self.stroke_point(x, y, pressure);
         match action {
             0 => {
                 if self.doc.is_stroking() {
                     return;
                 }
+                self.stabilizer.set_level(self.doc.stabilizer_level);
+                let (sp, spr) = self.stabilizer.begin(Vec2::new(point.x, point.y), point.pressure);
+                let filtered = StrokePoint {
+                    x: sp.x,
+                    y: sp.y,
+                    pressure: spr,
+                };
                 let (size, opacity) = self.active_size_opacity();
                 match self
                     .doc
-                    .begin_stroke(self.tool, size, opacity, self.color_argb, point)
+                    .begin_stroke(self.tool, size, opacity, self.color_argb, filtered)
                 {
                     Ok(tiles) => {
                         let layer_id = self.doc.active_layer_id;
-                        if !tiles.is_empty() {
-                            for coord in tiles {
-                                self.dirty_tiles.insert((layer_id, coord));
-                            }
-                            self.paint_dirty = true;
-                        }
+                        self.mark_tiles(layer_id, tiles);
                     }
-                    Err(msg) => self.push_message(msg),
+                    Err(msg) => {
+                        self.stabilizer.reset();
+                        self.push_message(msg);
+                    }
                 }
             }
             1 => {
@@ -390,40 +475,77 @@ impl EngineState {
                     return;
                 }
                 let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
-                let tiles = self.doc.stroke_to(point);
-                if !tiles.is_empty() {
-                    for coord in tiles {
-                        self.dirty_tiles.insert((layer_id, coord));
-                    }
-                    self.paint_dirty = true;
-                }
+                let (sp, spr) =
+                    self.stabilizer
+                        .filter(Vec2::new(point.x, point.y), point.pressure);
+                let tiles = self.doc.stroke_to(StrokePoint {
+                    x: sp.x,
+                    y: sp.y,
+                    pressure: spr,
+                });
+                self.mark_tiles(layer_id, tiles);
             }
             2 => {
                 if !self.doc.is_stroking() {
                     return;
                 }
                 let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
-                let tiles = self.doc.stroke_to(point);
-                for coord in tiles {
-                    self.dirty_tiles.insert((layer_id, coord));
+                let (sp, spr) =
+                    self.stabilizer
+                        .filter(Vec2::new(point.x, point.y), point.pressure);
+                let mut tiles = self.doc.stroke_to(StrokePoint {
+                    x: sp.x,
+                    y: sp.y,
+                    pressure: spr,
+                });
+                for (tp, tpr) in self.stabilizer.finish(Vec2::new(point.x, point.y), point.pressure)
+                {
+                    tiles.extend(self.doc.stroke_to(StrokePoint {
+                        x: tp.x,
+                        y: tp.y,
+                        pressure: tpr,
+                    }));
                 }
+                self.mark_tiles(layer_id, tiles);
                 if self.doc.end_stroke().is_some() {
                     self.paint_dirty = true;
                     self.schedule_autosave();
                 }
             }
             3 => {
+                self.stabilizer.reset();
                 let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
                 let tiles = self.doc.cancel_stroke();
-                if !tiles.is_empty() {
-                    for coord in tiles {
-                        self.dirty_tiles.insert((layer_id, coord));
-                    }
-                    self.paint_dirty = true;
-                }
+                self.mark_tiles(layer_id, tiles);
             }
             _ => {}
         }
+    }
+
+    fn sample_color(&mut self, x: f32, y: f32) -> u32 {
+        let (cx, cy) = self
+            .viewport
+            .screen_to_canvas(x, y, self.doc.width, self.doc.height);
+        let inside = cx >= 0.0
+            && cy >= 0.0
+            && cx < self.doc.width as f32
+            && cy < self.doc.height as f32;
+        if !inside {
+            return 0;
+        }
+        #[cfg(target_os = "android")]
+        {
+            self.render_if_needed();
+            if let Some(renderer) = self.renderer.as_ref() {
+                if let Some(color) = renderer.sample_screen(x, y) {
+                    return color;
+                }
+            }
+        }
+        // CPU fallback (desktop / no GL surface yet).
+        self.doc
+            .sample_canvas_argb(cx.floor() as i32, cy.floor() as i32)
+            .unwrap_or(0)
     }
 
     #[cfg(target_os = "android")]
@@ -443,7 +565,8 @@ impl EngineState {
             )
         };
         if sw > 0 && sh > 0 && self.viewport.view_w <= 0.0 {
-            self.viewport.set_size(sw as f32, sh as f32, self.doc.width, self.doc.height);
+            self.viewport
+                .set_size(sw as f32, sh as f32, self.doc.width, self.doc.height);
         }
         match Renderer::new(win_ptr, sw.max(1), sh.max(1)) {
             Ok(renderer) => {
@@ -451,6 +574,7 @@ impl EngineState {
                 self.renderer = Some(renderer);
                 self.dirty_tiles.clear();
                 self.paint_dirty = true;
+                self.force_paint_frames = 3;
             }
             Err(err) => {
                 log::error!("renderer init failed: {}", err);
@@ -463,7 +587,7 @@ impl EngineState {
     }
 
     fn render_if_needed(&mut self) {
-        if !self.paint_dirty {
+        if !self.paint_dirty && self.force_paint_frames == 0 {
             return;
         }
         #[cfg(target_os = "android")]
@@ -475,15 +599,36 @@ impl EngineState {
                 match renderer.render(doc, viewport, dirty_tiles) {
                     Ok(()) => {
                         self.paint_dirty = false;
+                        self.force_paint_frames = self.force_paint_frames.saturating_sub(1);
                     }
                     Err(err) => {
                         log::error!("render error: {}", err);
                         self.push_message(format!("渲染错误: {}", err));
                         self.paint_dirty = false;
+                        self.force_paint_frames = self.force_paint_frames.saturating_sub(1);
                     }
                 }
             }
         }
+    }
+
+    fn apply_loaded(&mut self, doc: Document, meta: Option<ProjectMeta>, path: Option<PathBuf>) {
+        let name = meta
+            .as_ref()
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| "v0.1 作品".to_string());
+        let created = meta
+            .as_ref()
+            .map(|m| m.created_at_ms)
+            .unwrap_or_else(project_v2::now_ms);
+        self.doc = doc;
+        self.project_name = name;
+        self.project_created_at = created;
+        self.project_path = path;
+        self.layer_opacity_gesture = None;
+        self.stabilizer.reset();
+        self.invalidate_gpu();
+        self.schedule_autosave();
     }
 
     /// Returns false when the render loop should stop.
@@ -514,6 +659,7 @@ impl EngineState {
                         renderer.resize(width, height);
                     }
                     self.paint_dirty = true;
+                    self.force_paint_frames = 3;
                 }
             }
             EngineCmd::Vsync => {
@@ -527,11 +673,40 @@ impl EngineState {
                     .set_transform(zoom, pan_x, pan_y, self.doc.width, self.doc.height);
                 self.paint_dirty = true;
             }
+            EngineCmd::UpdateViewportFull { zoom, rotation, pan_x, pan_y } => {
+                self.viewport.set_transform_full(
+                    zoom,
+                    rotation,
+                    pan_x,
+                    pan_y,
+                    self.doc.width,
+                    self.doc.height,
+                );
+                self.paint_dirty = true;
+            }
             EngineCmd::ResetViewport => {
                 self.viewport.reset();
-                self.viewport
-                    .clamp_pan(self.doc.width, self.doc.height);
+                self.viewport.clamp_pan(self.doc.width, self.doc.height);
                 self.paint_dirty = true;
+            }
+            EngineCmd::ResetViewportFit => {
+                self.viewport.reset_to_fit();
+                self.viewport.clamp_pan(self.doc.width, self.doc.height);
+                self.paint_dirty = true;
+            }
+            EngineCmd::SetStabilizerLevel(level) => {
+                let level = if level.is_finite() {
+                    level.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                self.doc.stabilizer_level = level;
+                self.stabilizer.set_level(level);
+                self.schedule_autosave();
+            }
+            EngineCmd::SampleColor { x, y, reply } => {
+                let color = self.sample_color(x, y);
+                let _ = reply.send(color as i32);
             }
             EngineCmd::SetToolType(tool_type) => {
                 self.tool = Tool::from_u8(tool_type);
@@ -645,27 +820,18 @@ impl EngineState {
                 let _ = reply.send(ok);
             }
             EngineCmd::SaveProject { path, reply } => {
-                let result = project::save_project(&PathBuf::from(&path), &self.doc);
-                match result {
-                    Ok(()) => {
-                        self.saved_seq += 1;
-                        self.last_save_ok = true;
-                        self.push_message("项目已保存");
-                        let _ = reply.send(true);
-                    }
-                    Err(err) => {
-                        self.push_message(format!("保存失败: {}", err));
-                        let _ = reply.send(false);
-                    }
+                let ok = self.save_sync(PathBuf::from(&path), false);
+                if ok {
+                    self.project_path = Some(PathBuf::from(&path));
+                    self.push_message("项目已保存");
                 }
+                let _ = reply.send(ok);
             }
             EngineCmd::LoadProject { path, reply } => {
-                match project::load_project(&PathBuf::from(&path)) {
-                    Ok(doc) => {
-                        self.doc = doc;
-                        self.layer_opacity_gesture = None;
-                        self.invalidate_gpu();
-                        self.schedule_autosave();
+                let p = PathBuf::from(&path);
+                match load_project_any(&p) {
+                    Ok((doc, meta)) => {
+                        self.apply_loaded(doc, meta, Some(p));
                         self.push_message("项目已加载");
                         let _ = reply.send(true);
                     }
@@ -709,10 +875,21 @@ impl EngineState {
                     self.push_message(format!("自动保存失败: {}", err));
                 }
             },
-            EngineCmd::Shutdown { reply } => {
-                if self.storage_dir.is_some() {
-                    self.flush_autosave_sync();
+            EngineCmd::CloseProject { reply } => {
+                self.flush_autosave_sync();
+                let _ = self.saver_tx.send(SaverMsg::Shutdown);
+                if let Some(join) = self.saver_join.take() {
+                    let _ = join.join();
                 }
+                #[cfg(target_os = "android")]
+                if let Some(renderer) = self.renderer.take() {
+                    drop(renderer);
+                }
+                let _ = reply.send(());
+                return false;
+            }
+            EngineCmd::Shutdown { reply } => {
+                self.flush_autosave_sync();
                 let _ = self.saver_tx.send(SaverMsg::Shutdown);
                 if let Some(join) = self.saver_join.take() {
                     let _ = join.join();
@@ -726,6 +903,23 @@ impl EngineState {
             }
         }
         true
+    }
+}
+
+/// Loads either a .coniproj v1 (v0.2) or a legacy v0.1 "CONI" file.
+pub fn load_project_any(path: &Path) -> Result<(Document, Option<ProjectMeta>), String> {
+    let mut head = [0u8; 8];
+    let mut file = std::fs::File::open(path).map_err(|e| format!("打开项目失败: {}", e))?;
+    use std::io::Read;
+    file.read_exact(&mut head)
+        .map_err(|e| format!("读取项目头失败: {}", e))?;
+    drop(file);
+    if &head == project_v2::PROJECT_MAGIC {
+        let (doc, meta) = project_v2::load_document(path)?;
+        Ok((doc, Some(meta)))
+    } else {
+        let doc = project::load_project(path)?;
+        Ok((doc, None))
     }
 }
 
@@ -753,7 +947,18 @@ fn log_cmd(cmd: &EngineCmd) {
         EngineCmd::UpdateViewport { zoom, pan_x, pan_y } => {
             log::info!("cmd UpdateViewport zoom={:.3} pan=({:.1},{:.1})", zoom, pan_x, pan_y)
         }
+        EngineCmd::UpdateViewportFull { zoom, rotation, pan_x, pan_y } => {
+            log::info!(
+                "cmd UpdateViewportFull zoom={:.3} rot={:.1} pan=({:.1},{:.1})",
+                zoom,
+                rotation.to_degrees(),
+                pan_x,
+                pan_y
+            )
+        }
         EngineCmd::ResetViewport => log::info!("cmd ResetViewport"),
+        EngineCmd::ResetViewportFit => log::info!("cmd ResetViewportFit"),
+        EngineCmd::SetStabilizerLevel(level) => log::info!("cmd SetStabilizerLevel {:.2}", level),
         EngineCmd::SetToolType(t) => log::info!("cmd SetToolType {}", t),
         EngineCmd::SurfaceCreated { window } => log::info!("cmd SurfaceCreated 0x{:x}", window),
         EngineCmd::SurfaceChanged { width, height } => {
@@ -765,6 +970,7 @@ fn log_cmd(cmd: &EngineCmd) {
         EngineCmd::ExportPng { .. } => log::info!("cmd ExportPng"),
         EngineCmd::FlushAutosave { .. } => log::info!("cmd FlushAutosave"),
         EngineCmd::TrimMemory { level } => log::info!("cmd TrimMemory {}", level),
+        EngineCmd::CloseProject { .. } => log::info!("cmd CloseProject"),
         EngineCmd::Shutdown { .. } => log::info!("cmd Shutdown"),
         _ => {}
     }
@@ -787,31 +993,26 @@ fn init_logging() {
 
 fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, config: EngineConfig) {
     init_logging();
+    let EngineConfig {
+        doc,
+        project_path,
+        project_name,
+        created_at_ms,
+        storage_dir,
+    } = config;
     log::info!(
-        "engine starting: {}x{}, bg=0x{:08X}",
-        config.width,
-        config.height,
-        config.bg_color
+        "engine starting: {}x{} dpi={}, bg=0x{:08X}, project={}",
+        doc.width,
+        doc.height,
+        doc.dpi,
+        doc.bg_color,
+        project_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| "<unsaved>".to_string())
     );
-    let storage_dir = config.storage_dir.map(PathBuf::from);
-    let mut doc = Document::new(config.width, config.height, config.bg_color);
-    let mut restored = false;
-    if let Some(dir) = &storage_dir {
-        let autosave = dir.join(AUTOSAVE_FILE);
-        if autosave.exists() {
-            match project::load_project(&autosave) {
-                Ok(loaded) => {
-                    doc = loaded;
-                    restored = true;
-                    log::info!("autosave restored");
-                }
-                Err(err) => {
-                    log::warn!("autosave restore failed: {}", err);
-                }
-            }
-        }
-    }
 
+    let storage_dir = storage_dir.map(PathBuf::from);
     let (saver_tx, saver_rx) = unbounded::<SaverMsg>();
     let saver_cmd_tx = cmd_tx.clone();
     let saver_join = thread::Builder::new()
@@ -819,8 +1020,8 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         .spawn(move || {
             while let Ok(msg) = saver_rx.recv() {
                 match msg {
-                    SaverMsg::Save { path, project, notify, reply } => {
-                        let result = project::save_project_file(&path, &project);
+                    SaverMsg::Save { path, snapshot, notify, reply } => {
+                        let result = project_v2::save_snapshot(&path, &snapshot);
                         if let Some(reply_tx) = reply {
                             let _ = reply_tx.send(result.clone());
                         }
@@ -843,10 +1044,15 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         eraser_size: 40.0,
         eraser_opacity: 1.0,
         color_argb: 0xFF1E1E24,
+        stabilizer: StrokeStabilizer::new(),
+        project_path,
+        project_name,
+        project_created_at: created_at_ms,
         #[cfg(target_os = "android")]
         renderer: None,
         dirty_tiles: HashSet::new(),
         paint_dirty: true,
+        force_paint_frames: 3,
         storage_dir,
         autosave_due: None,
         layer_opacity_gesture: None,
@@ -857,9 +1063,6 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         saver_tx,
         saver_join,
     };
-    if restored {
-        state.push_message("已恢复上次自动保存的画作");
-    }
 
     'outer: loop {
         let timeout = if state.autosave_due.is_some() {

@@ -1,44 +1,68 @@
 package com.conipainter.app
 
-import android.content.Context
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.conipainter.app.engine.ConiPainterJNI
 import com.conipainter.app.engine.EngineController
+import com.conipainter.app.engine.ProjectStore
 import com.conipainter.app.ui.ActiveSlider
 import com.conipainter.app.ui.BrushPreviewRing
 import com.conipainter.app.ui.CompactPainterScreen
 import com.conipainter.app.ui.ConiPainterTheme
+import com.conipainter.app.ui.GalleryScreen
+import com.conipainter.app.ui.GestureCapsule
+import com.conipainter.app.ui.MagnifierOverlay
 import com.conipainter.app.ui.PainterSurfaceView
 import com.conipainter.app.ui.PainterUiState
+import com.conipainter.app.ui.StabilizerWavePreview
 import com.conipainter.app.ui.TabletPainterScreen
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private lateinit var controller: EngineController
-    private var engineReady = false
+    internal var engineReady = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,15 +77,26 @@ class MainActivity : ComponentActivity() {
         }
 
         controller = EngineController()
-        // Storage dir must be known before the engine starts so that a cold
-        // start restores autosave.coniproj automatically.
         ConiPainterJNI.nativeSetStorageDir(filesDir.absolutePath)
-        ConiPainterJNI.nativeInitEngine(2048, 2048, 0xFFFFFFFF.toInt())
-        engineReady = true
+
+        // FR-201 crash recovery: if the process died while a canvas was open,
+        // reopen that project directly instead of landing on the gallery.
+        val session = ProjectStore.sessionPath(this)
+        val restoredPath = if (session != null) {
+            if (ConiPainterJNI.nativeOpenProject(session)) {
+                session
+            } else {
+                ProjectStore.clearSession(this)
+                null
+            }
+        } else {
+            null
+        }
+        engineReady = restoredPath != null
 
         setContent {
             ConiPainterTheme {
-                PainterApp(controller)
+                ConiPainterApp(controller, restoredPath)
             }
         }
     }
@@ -93,13 +128,122 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-fun PainterApp(controller: EngineController) {
+fun ConiPainterApp(controller: EngineController, restoredPath: String?) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val compact = LocalConfiguration.current.screenWidthDp < 600
+    val activity = context as? MainActivity
+
+    var canvasPath by remember { mutableStateOf(restoredPath) }
+    var galleryVersion by remember { mutableIntStateOf(0) }
+    var busyText by remember { mutableStateOf<String?>(null) }
+
+    fun openProject(path: String) {
+        if (busyText != null) return
+        busyText = "正在打开作品…"
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) { ProjectStore.open(context, path) }
+            busyText = null
+            if (ok) {
+                activity?.engineReady = true
+                controller.refresh()
+                canvasPath = path
+            } else {
+                Toast.makeText(context, "打开作品失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun createProject(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        bgColor: Int,
+        name: String,
+        onResult: (String?) -> Unit
+    ) {
+        scope.launch {
+            val path = withContext(Dispatchers.IO) {
+                ProjectStore.create(context, width, height, dpi, bgColor, name)
+            }
+            if (path != null) {
+                activity?.engineReady = true
+                controller.refresh()
+                canvasPath = path
+            }
+            onResult(path)
+        }
+    }
+
+    fun backToGallery() {
+        if (busyText != null) return
+        busyText = "正在保存作品…"
+        scope.launch {
+            withContext(Dispatchers.IO) { ProjectStore.close(context) }
+            activity?.engineReady = false
+            busyText = null
+            canvasPath = null
+            galleryVersion++
+        }
+    }
+
+    BackHandler(enabled = canvasPath != null) {
+        if (busyText == null) backToGallery()
+    }
+
+    Box(Modifier.fillMaxSize().background(Color(0xFF0E1014))) {
+        if (canvasPath != null) {
+            key(canvasPath) {
+                CanvasRoute(
+                    controller = controller,
+                    compact = compact,
+                    onBackToGallery = { backToGallery() }
+                )
+            }
+        } else {
+            GalleryScreen(
+                version = galleryVersion,
+                compact = compact,
+                onOpenProject = { openProject(it) },
+                onCreateProject = { w, h, dpi, bg, name, onResult ->
+                    createProject(w, h, dpi, bg, name, onResult)
+                },
+                onNotify = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+            )
+        }
+
+        // Blocking progress overlay for open/save transitions.
+        val busy = busyText
+        if (busy != null) {
+            val interaction = remember { MutableInteractionSource() }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color(0xAA0E1014))
+                    .clickable(interactionSource = interaction, indication = null) {},
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    CircularProgressIndicator(color = com.conipainter.app.ui.CpColors.Accent)
+                    Spacer(Modifier.height(12.dp))
+                    Text(busy, color = com.conipainter.app.ui.CpColors.TextPrimary, fontSize = 13.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CanvasRoute(
+    controller: EngineController,
+    compact: Boolean,
+    onBackToGallery: () -> Unit
+) {
     val context = LocalContext.current
     val state = controller.state
-    val compact = LocalConfiguration.current.screenWidthDp < 600
     val ui = remember(compact) { PainterUiState(controller, compact) }
 
-    val prefs = remember { context.getSharedPreferences("coni_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember { context.getSharedPreferences("coni_prefs", android.content.Context.MODE_PRIVATE) }
     val recentColors = remember {
         mutableStateListOf<Int>().apply {
             prefs.getString("recent_colors", "")
@@ -150,7 +294,7 @@ fun PainterApp(controller: EngineController) {
 
     Box(Modifier.fillMaxSize()) {
         AndroidView(
-            factory = { ctx -> PainterSurfaceView(ctx, controller) },
+            factory = { ctx -> PainterSurfaceView(ctx, controller, ui) },
             modifier = Modifier.matchParentSize()
         )
 
@@ -178,7 +322,8 @@ fun PainterApp(controller: EngineController) {
                     onColorBallClick = {
                         if (ui.colorPopupOpen) closeColorPopup() else ui.colorPopupOpen = true
                     },
-                    onColorPopupClosed = { closeColorPopup() }
+                    onColorPopupClosed = { closeColorPopup() },
+                    onBackToGallery = onBackToGallery
                 )
             } else {
                 TabletPainterScreen(
@@ -188,20 +333,44 @@ fun PainterApp(controller: EngineController) {
                     onColorBallClick = {
                         if (ui.colorPopupOpen) closeColorPopup() else ui.colorPopupOpen = true
                     },
-                    onColorPopupClosed = { closeColorPopup() }
+                    onColorPopupClosed = { closeColorPopup() },
+                    onBackToGallery = onBackToGallery
                 )
             }
-        }
 
-        // 1:1 diameter double-stroke preview ring at the screen centre while
-        // dragging the size or opacity slider.
-        if (ui.activeSlider != ActiveSlider.None) {
-            val eff = state.effScale.takeIf { it > 0f } ?: 0.25f
-            BrushPreviewRing(
-                sizePx = ui.sizeDisplay,
-                effScale = eff,
-                modifier = Modifier.fillMaxSize().align(Alignment.Center)
+            // FR-203 rotation degree capsule / FR-204 undo-redo toast.
+            GestureCapsule(
+                ui = ui,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(top = 54.dp)
             )
+
+            // FR-205 live stabilizer preview while dragging the slider.
+            if (ui.stabilizerDragging) {
+                StabilizerWavePreview(
+                    level = ui.stabilizerDisplay,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+
+            // 1:1 diameter double-stroke preview ring at the screen centre while
+            // dragging the size or opacity slider.
+            if (ui.activeSlider != ActiveSlider.None) {
+                val eff = state.effScale.takeIf { it > 0f } ?: 0.25f
+                BrushPreviewRing(
+                    sizePx = ui.sizeDisplay,
+                    effScale = eff,
+                    modifier = Modifier.fillMaxSize().align(Alignment.Center)
+                )
+            }
+
+            // FR-206 magnifier eyedropper ring.
+            if (ui.loupeVisible) {
+                MagnifierOverlay(ui = ui, modifier = Modifier.fillMaxSize())
+            }
         }
     }
 }

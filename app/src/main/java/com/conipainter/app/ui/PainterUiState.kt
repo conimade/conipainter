@@ -4,6 +4,7 @@ import android.content.Context
 import android.widget.Toast
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
@@ -33,10 +34,30 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
     var exporting by mutableStateOf(false)
         private set
 
+    // --- v0.2 stabilizer (per-canvas, persisted by the engine) ---
+    var stabilizerPanelOpen by mutableStateOf(false)
+    private var liveStabilizer by mutableFloatStateOf(0f)
+    var stabilizerDragging by mutableStateOf(false)
+        private set
+
+    // --- v0.2 eyedropper / long-press magnifier ---
+    var eyedropperMode by mutableStateOf(false)
+    var loupeVisible by mutableStateOf(false)
+    var loupeX by mutableFloatStateOf(0f)
+    var loupeY by mutableFloatStateOf(0f)
+    var loupeColor by mutableIntStateOf(0)
+    var loupeOutside by mutableStateOf(false)
+
+    // --- v0.2 rotation degree capsule / gesture toast ---
+    var rotationOverlayDeg by mutableStateOf<Float?>(null)
+    var gestureToast by mutableStateOf<String?>(null)
+
     val sizeDisplay: Float
         get() = if (activeSlider == ActiveSlider.Size) liveSize else controller.state.activeSize
     val opacityDisplay: Float
         get() = if (activeSlider == ActiveSlider.Opacity) liveOpacity else controller.state.activeOpacity
+    val stabilizerDisplay: Float
+        get() = if (stabilizerDragging) liveStabilizer else controller.state.stabilizerLevel
 
     fun beginSlider(kind: ActiveSlider) {
         val st = controller.state
@@ -61,6 +82,58 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         if (activeSlider == ActiveSlider.None) return
         controller.refresh()
         activeSlider = ActiveSlider.None
+    }
+
+    fun beginStabilizer() {
+        liveStabilizer = controller.state.stabilizerLevel
+        stabilizerDragging = true
+    }
+
+    fun dragStabilizer(v: Float) {
+        if (!stabilizerDragging) return
+        liveStabilizer = v.coerceIn(0f, 1f)
+        controller.setStabilizerLevelLive(liveStabilizer)
+    }
+
+    fun endStabilizer() {
+        if (!stabilizerDragging) return
+        controller.refresh()
+        stabilizerDragging = false
+    }
+
+    // --- eyedropper helpers (called from PainterSurfaceView) ---
+
+    fun showLoupe(x: Float, y: Float, argb: Int) {
+        loupeX = x
+        loupeY = y
+        loupeVisible = true
+        loupeOutside = argb == 0 || (argb ushr 24) == 0
+        if (!loupeOutside) loupeColor = argb
+    }
+
+    fun hideLoupe() {
+        loupeVisible = false
+        loupeOutside = false
+    }
+
+    fun startEyedropper() {
+        eyedropperMode = true
+    }
+
+    fun toggleEyedropper() {
+        val next = !eyedropperMode
+        eyedropperMode = next
+        if (!next) hideLoupe()
+    }
+
+    /** Confirms a picked colour and automatically returns to the brush. */
+    fun confirmPick(argb: Int) {
+        if (argb != 0 && (argb ushr 24) != 0) {
+            controller.setColor(argb)
+            controller.setTool(0)
+        }
+        eyedropperMode = false
+        hideLoupe()
     }
 
     fun startExport(context: Context, scope: CoroutineScope) {

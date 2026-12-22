@@ -25,7 +25,12 @@ object ConiPainterJNI {
     )
 
     @JvmStatic external fun nativeUpdateViewportTransform(scale: Float, translateX: Float, translateY: Float)
+    @JvmStatic external fun nativeUpdateViewportFull(scale: Float, rotationRad: Float, translateX: Float, translateY: Float)
     @JvmStatic external fun nativeResetViewport()
+    @JvmStatic external fun nativeResetViewportFit()
+
+    @JvmStatic external fun nativeSetStabilizerLevel(level: Float)
+    @JvmStatic external fun nativeSampleColorAtScreen(screenX: Float, screenY: Float): Int
 
     @JvmStatic external fun nativeSetToolType(toolType: Int)
     @JvmStatic external fun nativeSetBrushParams(sizePx: Float, opacity: Float, argbColor: Int)
@@ -48,4 +53,19 @@ object ConiPainterJNI {
     @JvmStatic external fun nativeOnTrimMemory(level: Int)
 
     @JvmStatic external fun nativeGetStateJson(): String?
+
+    // ---------------------------------------------------------- v0.2 gallery
+
+    @JvmStatic external fun nativeNewProjectPath(): String?
+    @JvmStatic external fun nativeCreateNewCanvas(
+        width: Int, height: Int, dpi: Int, bgColor: Int, filePath: String, name: String
+    ): Boolean
+    @JvmStatic external fun nativeOpenProject(filePath: String): Boolean
+    @JvmStatic external fun nativeCloseProject(): Boolean
+    @JvmStatic external fun nativeExtractThumbnailJpeg(projectPath: String): ByteArray?
+    @JvmStatic external fun nativeReadProjectMeta(projectPath: String): String?
+    @JvmStatic external fun nativeRenameProject(projectPath: String, name: String): Boolean
+    @JvmStatic external fun nativeDuplicateProject(srcPath: String, dstPath: String, name: String): Boolean
+    @JvmStatic external fun nativeExportProjectPng(projectPath: String, outputPath: String): Boolean
+    @JvmStatic external fun nativeMigrateLegacyAutosave(storageDir: String): String?
 }

@@ -23,6 +23,7 @@ data class UiMessage(val seq: Long, val text: String)
 data class UiState(
     val canvasWidth: Int = 2048,
     val canvasHeight: Int = 2048,
+    val dpi: Int = 300,
     val tool: Int = 0,
     val brushSize: Float = 24f,
     val brushOpacity: Float = 1f,
@@ -38,11 +39,15 @@ data class UiState(
     val undoDepth: Int = 0,
     val redoDepth: Int = 0,
     val zoom: Float = 1f,
+    val rotationDeg: Float = 0f,
+    val stabilizerLevel: Float = 0f,
     val effScale: Float = 0f,
     val panX: Float = 0f,
     val panY: Float = 0f,
     val viewW: Float = 0f,
     val viewH: Float = 0f,
+    val projectName: String = "",
+    val projectPath: String = "",
     val savedSeq: Long = 0,
     val lastSaveOk: Boolean = true,
     val messages: List<UiMessage> = emptyList(),
@@ -105,6 +110,7 @@ class EngineController {
         return UiState(
             canvasWidth = o.optInt("canvasWidth", 2048),
             canvasHeight = o.optInt("canvasHeight", 2048),
+            dpi = o.optInt("dpi", 300),
             tool = o.optInt("tool", 0),
             brushSize = o.optDouble("brushSize", 24.0).toFloat(),
             brushOpacity = o.optDouble("brushOpacity", 1.0).toFloat(),
@@ -120,11 +126,15 @@ class EngineController {
             undoDepth = o.optInt("undoDepth", 0),
             redoDepth = o.optInt("redoDepth", 0),
             zoom = o.optDouble("zoom", 1.0).toFloat(),
+            rotationDeg = o.optDouble("rotationDeg", 0.0).toFloat(),
+            stabilizerLevel = o.optDouble("stabilizerLevel", 0.0).toFloat(),
             effScale = o.optDouble("effScale", 0.0).toFloat(),
             panX = o.optDouble("panX", 0.0).toFloat(),
             panY = o.optDouble("panY", 0.0).toFloat(),
             viewW = o.optDouble("viewW", 0.0).toFloat(),
             viewH = o.optDouble("viewH", 0.0).toFloat(),
+            projectName = o.optString("projectName", ""),
+            projectPath = o.optString("projectPath", ""),
             savedSeq = o.optLong("savedSeq", 0),
             lastSaveOk = o.optBoolean("lastSaveOk", true),
             messages = messages,
@@ -168,6 +178,27 @@ class EngineController {
         ConiPainterJNI.nativeSetBrushParams(state.activeSize, state.activeOpacity, argb or 0xFF000000.toInt())
         refresh()
     }
+
+    // ------------------------------------------------------------ stabilizer
+
+    /** Live update while dragging the 0-100% stabilizer slider. */
+    fun setStabilizerLevelLive(level: Float) {
+        ConiPainterJNI.nativeSetStabilizerLevel(level.coerceIn(0f, 1f))
+    }
+
+    fun setStabilizerLevel(level: Float) {
+        setStabilizerLevelLive(level)
+        refresh()
+    }
+
+    // ------------------------------------------------------------ eyedropper
+
+    /**
+     * Samples the composited on-screen colour at the given surface pixel.
+     * Returns 0 when the point is outside the canvas.
+     */
+    fun sampleColorAtScreen(x: Float, y: Float): Int =
+        ConiPainterJNI.nativeSampleColorAtScreen(x, y)
 
     // ------------------------------------------------------------ history
 
@@ -235,8 +266,17 @@ class EngineController {
 
     // ------------------------------------------------------------ viewport
 
+    fun updateViewportFull(zoom: Float, rotationRad: Float, panX: Float, panY: Float) {
+        ConiPainterJNI.nativeUpdateViewportFull(zoom, rotationRad, panX, panY)
+    }
+
     fun resetViewport() {
         ConiPainterJNI.nativeResetViewport()
+        refresh()
+    }
+
+    fun resetViewportFit() {
+        ConiPainterJNI.nativeResetViewportFit()
         refresh()
     }
 }

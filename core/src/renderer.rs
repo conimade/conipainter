@@ -76,6 +76,25 @@ void main() {
 }
 "#;
 
+const BLIT_VS: &str = r#"#version 300 es
+layout(location = 0) in vec2 aUnit;
+out vec2 vUv;
+void main() {
+    vUv = aUnit;
+    gl_Position = vec4(aUnit * 2.0 - 1.0, 0.0, 1.0);
+}
+"#;
+
+const BLIT_FS: &str = r#"#version 300 es
+precision mediump float;
+in vec2 vUv;
+uniform sampler2D uTex;
+out vec4 outColor;
+void main() {
+    outColor = texture(uTex, vUv);
+}
+"#;
+
 fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> Result<glow::Program, String> {
     unsafe {
         let vs = gl.create_shader(glow::VERTEX_SHADER)?;
@@ -126,6 +145,10 @@ pub struct Renderer {
     tile_prog: glow::Program,
     color_prog: glow::Program,
     checker_prog: glow::Program,
+    blit_prog: glow::Program,
+    /// Offscreen composite target (Stage 2). All scene drawing goes here so
+    /// the eyedropper can glReadPixels exact on-screen colours.
+    fbo: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     gpu_tiles: HashMap<(u32, TileCoord), GpuTile>,
@@ -199,10 +222,11 @@ impl Renderer {
             }
         };
 
-        let result: Result<(glow::Program, glow::Program, glow::Program, glow::VertexArray, glow::Buffer), String> = (|| unsafe {
+        let result: Result<(glow::Program, glow::Program, glow::Program, glow::Program, glow::VertexArray, glow::Buffer), String> = (|| unsafe {
             let tile_prog = compile_program(&gl, TILE_VS, TILE_FS)?;
             let color_prog = compile_program(&gl, COLOR_VS, COLOR_FS)?;
             let checker_prog = compile_program(&gl, CHECKER_VS, CHECKER_FS)?;
+            let blit_prog = compile_program(&gl, BLIT_VS, BLIT_FS)?;
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
             gl.bind_vertex_array(Some(vao));
@@ -218,11 +242,11 @@ impl Renderer {
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            Ok((tile_prog, color_prog, checker_prog, vao, vbo))
+            Ok((tile_prog, color_prog, checker_prog, blit_prog, vao, vbo))
         })();
 
         match result {
-            Ok((tile_prog, color_prog, checker_prog, vao, vbo)) => Ok(Self {
+            Ok((tile_prog, color_prog, checker_prog, blit_prog, vao, vbo)) => Ok(Self {
                 egl,
                 display,
                 context,
@@ -232,6 +256,8 @@ impl Renderer {
                 tile_prog,
                 color_prog,
                 checker_prog,
+                blit_prog,
+                fbo: None,
                 vao,
                 vbo,
                 gpu_tiles: HashMap::new(),
@@ -282,6 +308,122 @@ impl Renderer {
         }
     }
 
+    /// (Re)creates the offscreen composite target at surface resolution.
+    fn ensure_fbo(&mut self) -> Result<(), String> {
+        let w = self.surface_w.max(1);
+        let h = self.surface_h.max(1);
+        if let Some((_, _, fw, fh)) = self.fbo {
+            if fw == w && fh == h {
+                return Ok(());
+            }
+        }
+        unsafe {
+            if let Some((fbo, tex, _, _)) = self.fbo.take() {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                self.gl.delete_framebuffer(fbo);
+                self.gl.delete_texture(tex);
+            }
+            let tex = self.gl.create_texture()?;
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                None,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            let fbo = self.gl.create_framebuffer()?;
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            self.gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            let status = self.gl.check_framebuffer_status(glow::FRAMEBUFFER);
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.bind_texture(glow::TEXTURE_2D, None);
+            if status != glow::FRAMEBUFFER_COMPLETE {
+                self.gl.delete_framebuffer(fbo);
+                self.gl.delete_texture(tex);
+                return Err(format!("offscreen framebuffer incomplete: 0x{:x}", status));
+            }
+            self.fbo = Some((fbo, tex, w, h));
+        }
+        Ok(())
+    }
+
+    /// Eyedropper (FR-206): averages the 3x3 screen pixels around the given
+    /// surface coordinate from the composite FBO and returns straight
+    /// ARGB8888. None when the offscreen target is unavailable.
+    pub fn sample_screen(&self, screen_x: f32, screen_y: f32) -> Option<u32> {
+        let (fbo, _, w, h) = self.fbo?;
+        if w < 3 || h < 3 {
+            return None;
+        }
+        let px = (screen_x.floor() as i32).clamp(0, w - 1);
+        let py = (screen_y.floor() as i32).clamp(0, h - 1);
+        // GL origin is bottom-left; clamp the 3x3 window inside the target.
+        let gx = (px - 1).clamp(0, w - 3);
+        let gy = ((h - 1 - py) - 1).clamp(0, h - 3);
+        let mut buf = [0u8; 3 * 3 * 4];
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            self.gl.pixel_store_i32(glow::PACK_ALIGNMENT, 1);
+            self.gl.read_pixels(
+                gx,
+                gy,
+                3,
+                3,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(&mut buf),
+            );
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        }
+        let mut acc = [0u32; 4];
+        for px in buf.chunks_exact(4) {
+            acc[0] += px[0] as u32;
+            acc[1] += px[1] as u32;
+            acc[2] += px[2] as u32;
+            acc[3] += px[3] as u32;
+        }
+        let n = 9u32;
+        let a = acc[3] / n;
+        if a == 0 {
+            return None;
+        }
+        // Composite is premultiplied; unpremultiply to straight ARGB8888.
+        let r = ((acc[0] / n) * 255 / a).min(255);
+        let g = ((acc[1] / n) * 255 / a).min(255);
+        let b = ((acc[2] / n) * 255 / a).min(255);
+        Some((a << 24) | (r << 16) | (g << 8) | b)
+    }
     pub fn render(
         &mut self,
         doc: &Document,
@@ -294,6 +436,13 @@ impl Renderer {
         if viewport.view_w <= 0.0 || viewport.view_h <= 0.0 {
             return Ok(());
         }
+        let use_fbo = match self.ensure_fbo() {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("eyedropper FBO unavailable, rendering direct: {}", err);
+                false
+            }
+        };
         let gl = &self.gl;
         let gpu_tiles = &mut self.gpu_tiles;
         let canvas_w = doc.width;
@@ -301,6 +450,11 @@ impl Renderer {
         let mvp = viewport.mvp(canvas_w, canvas_h).to_cols_array();
 
         unsafe {
+            if use_fbo {
+                if let Some((fbo, _, _, _)) = self.fbo {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+                }
+            }
             gl.viewport(0, 0, self.surface_w, self.surface_h);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
@@ -461,7 +615,25 @@ impl Renderer {
             gl.bind_vertex_array(None);
             gl.bind_texture(glow::TEXTURE_2D, None);
 
-            // ---- Stage 3: present to the window surface (vsync via swap)
+            // ---- Stage 3: blit the composite FBO to the window surface
+            if use_fbo {
+                if let Some((_, fbo_tex, fw, fh)) = self.fbo {
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    gl.viewport(0, 0, fw, fh);
+                    gl.disable(glow::BLEND);
+                    gl.use_program(Some(self.blit_prog));
+                    gl.active_texture(glow::TEXTURE0);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(fbo_tex));
+                    let loc = gl.get_uniform_location(self.blit_prog, "uTex");
+                    gl.uniform_1_i32(loc.as_ref(), 0);
+                    gl.bind_vertex_array(Some(self.vao));
+                    gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    gl.bind_vertex_array(None);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                }
+            }
+
+            // ---- Present to the window surface (vsync via swap)
             self.egl
                 .swap_buffers(self.display, self.surface)
                 .map_err(|e| format!("eglSwapBuffers failed: {:?}", e))?;
@@ -476,6 +648,11 @@ impl Drop for Renderer {
         unsafe {
             self.clear_tile_cache();
             let gl = &self.gl;
+            if let Some((fbo, tex, _, _)) = self.fbo.take() {
+                gl.delete_framebuffer(fbo);
+                gl.delete_texture(tex);
+            }
+            gl.delete_program(self.blit_prog);
             gl.delete_program(self.tile_prog);
             gl.delete_program(self.color_prog);
             gl.delete_program(self.checker_prog);

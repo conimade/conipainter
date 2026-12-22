@@ -1,9 +1,12 @@
-//! ConiPainter v0.1 Rust core engine.
+//! ConiPainter v0.2 Rust core engine.
 //!
 //! Layers:
 //! - sparse 256x256 tile storage with Arc<TileData> copy-on-write history
 //! - Catmull-Rom pressure brush + hard-edge eraser rasterizer (premultiplied RGBA)
-//! - bincode + lz4 project persistence, atomic autosave, PNG export
+//! - .coniproj v1 (bincode + lz4 + 256px JPEG cover) persistence, PNG export
+//! - 360-degree viewport rotation with 90-degree magnetic snapping
+//! - virtual-spring + EMA stroke stabilizer
+//! - offscreen FBO eyedropper (glReadPixels 3x3)
 //! - Android JNI bridge + dedicated render thread (EGL / OpenGL ES 3.2 via glow)
 
 pub mod brush;
@@ -12,6 +15,8 @@ pub mod engine;
 pub mod history;
 pub mod layer;
 pub mod project;
+pub mod project_v2;
+pub mod stabilizer;
 pub mod tile;
 pub mod viewport;
 

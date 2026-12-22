@@ -4,7 +4,7 @@
 
 use crate::engine::{self, EngineCmd};
 use jni::objects::{JObject, JString};
-use jni::sys::{jboolean, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jbyteArray, jfloat, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
 #[inline]
@@ -345,5 +345,270 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeGetS
     match env.new_string(&json) {
         Ok(s) => s.into_raw(),
         Err(_) => std::ptr::null_mut(),
+    }
+}
+
+// ---------------------------------------------------------------- v0.2 JNI
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeUpdateViewportFull(
+    _env: JNIEnv,
+    _this: JObject,
+    scale: jfloat,
+    rotation_rad: jfloat,
+    translate_x: jfloat,
+    translate_y: jfloat,
+) {
+    let _ = engine::send_cmd(EngineCmd::UpdateViewportFull {
+        zoom: scale,
+        rotation: rotation_rad,
+        pan_x: translate_x,
+        pan_y: translate_y,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeResetViewportFit(
+    _env: JNIEnv,
+    _this: JObject,
+) {
+    let _ = engine::send_cmd(EngineCmd::ResetViewportFit);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetStabilizerLevel(
+    _env: JNIEnv,
+    _this: JObject,
+    level: jfloat,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetStabilizerLevel(level));
+}
+
+/// Returns straight ARGB8888 sampled from the composite FBO (3x3 mean), or 0
+/// when the point is outside the canvas.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSampleColorAtScreen(
+    _env: JNIEnv,
+    _this: JObject,
+    screen_x: jfloat,
+    screen_y: jfloat,
+) -> jint {
+    engine::send_sync(|reply| EngineCmd::SampleColor {
+        x: screen_x,
+        y: screen_y,
+        reply,
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeNewProjectPath(
+    env: JNIEnv,
+    _this: JObject,
+) -> jstring {
+    let path = engine::storage_dir().map(|dir| {
+        crate::project_v2::new_project_path(&dir)
+            .to_string_lossy()
+            .to_string()
+    });
+    jstring_or_null(&env, path)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeCreateNewCanvas(
+    mut env: JNIEnv,
+    _this: JObject,
+    width: jint,
+    height: jint,
+    dpi: jint,
+    bg_color: jint,
+    file_path: JString,
+    name: JString,
+) -> jboolean {
+    let Some(path) = path_from_jstring(&mut env, &file_path) else {
+        return JNI_FALSE;
+    };
+    let Some(name) = path_from_jstring(&mut env, &name) else {
+        return JNI_FALSE;
+    };
+    let width = width.clamp(64, 4096) as u32;
+    let height = height.clamp(64, 4096) as u32;
+    let dpi = dpi.clamp(36, 600) as u32;
+    let doc = crate::document::Document::new_with_dpi(width, height, bg_color as u32, dpi);
+    let created = crate::project_v2::now_ms();
+    let snapshot = crate::project_v2::ProjectSnapshot::from_document(&doc, &name, created);
+    if let Err(err) = crate::project_v2::save_snapshot(std::path::Path::new(&path), &snapshot) {
+        log::error!("create project failed: {}", err);
+        return JNI_FALSE;
+    }
+    engine::start_engine_with_doc(doc, Some(std::path::PathBuf::from(&path)), name, created);
+    JNI_TRUE
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeOpenProject(
+    mut env: JNIEnv,
+    _this: JObject,
+    file_path: JString,
+) -> jboolean {
+    let Some(path) = path_from_jstring(&mut env, &file_path) else {
+        return JNI_FALSE;
+    };
+    let p = std::path::PathBuf::from(&path);
+    match engine::load_project_any(&p) {
+        Ok((doc, meta)) => {
+            let name = meta
+                .as_ref()
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| "v0.1 作品".to_string());
+            let created = meta
+                .as_ref()
+                .map(|m| m.created_at_ms)
+                .unwrap_or_else(crate::project_v2::now_ms);
+            engine::start_engine_with_doc(doc, Some(p), name, created);
+            JNI_TRUE
+        }
+        Err(err) => {
+            log::error!("open project failed: {}", err);
+            JNI_FALSE
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeCloseProject(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jboolean {
+    if !engine::is_running() {
+        return JNI_TRUE;
+    }
+    let ok = engine::send_sync(|reply| EngineCmd::CloseProject { reply }).is_some();
+    engine::shutdown_engine();
+    jbool(ok)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeExtractThumbnailJpeg(
+    mut env: JNIEnv,
+    _this: JObject,
+    file_path: JString,
+) -> jbyteArray {
+    let Some(path) = path_from_jstring(&mut env, &file_path) else {
+        return std::ptr::null_mut();
+    };
+    match crate::project_v2::read_thumbnail(std::path::Path::new(&path)) {
+        Ok(bytes) => match env.byte_array_from_slice(&bytes) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeReadProjectMeta(
+    env: JNIEnv,
+    _this: JObject,
+    file_path: JString,
+) -> jstring {
+    let mut env = env;
+    let Some(path) = path_from_jstring(&mut env, &file_path) else {
+        return std::ptr::null_mut();
+    };
+    let json = crate::project_v2::read_project_meta(std::path::Path::new(&path))
+        .ok()
+        .map(|meta| meta.to_json());
+    jstring_or_null(&env, json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeRenameProject(
+    mut env: JNIEnv,
+    _this: JObject,
+    file_path: JString,
+    name: JString,
+) -> jboolean {
+    let Some(path) = path_from_jstring(&mut env, &file_path) else {
+        return JNI_FALSE;
+    };
+    let Some(name) = path_from_jstring(&mut env, &name) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        crate::project_v2::rename_project(std::path::Path::new(&path), &name).is_ok(),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeDuplicateProject(
+    mut env: JNIEnv,
+    _this: JObject,
+    src_path: JString,
+    dst_path: JString,
+    name: JString,
+) -> jboolean {
+    let Some(src) = path_from_jstring(&mut env, &src_path) else {
+        return JNI_FALSE;
+    };
+    let Some(dst) = path_from_jstring(&mut env, &dst_path) else {
+        return JNI_FALSE;
+    };
+    let name = path_from_jstring(&mut env, &name).unwrap_or_default();
+    jbool(
+        crate::project_v2::duplicate_project(
+            std::path::Path::new(&src),
+            std::path::Path::new(&dst),
+            &name,
+        )
+        .is_ok(),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeExportProjectPng(
+    mut env: JNIEnv,
+    _this: JObject,
+    project_path: JString,
+    output_path: JString,
+) -> jboolean {
+    let Some(project) = path_from_jstring(&mut env, &project_path) else {
+        return JNI_FALSE;
+    };
+    let Some(output) = path_from_jstring(&mut env, &output_path) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        crate::project_v2::export_project_png(
+            std::path::Path::new(&project),
+            std::path::Path::new(&output),
+        )
+        .is_ok(),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeMigrateLegacyAutosave(
+    mut env: JNIEnv,
+    _this: JObject,
+    storage_dir: JString,
+) -> jstring {
+    let Some(dir) = path_from_jstring(&mut env, &storage_dir) else {
+        return std::ptr::null_mut();
+    };
+    let created = crate::project_v2::migrate_legacy_autosave(std::path::Path::new(&dir))
+        .ok()
+        .flatten()
+        .map(|p| p.to_string_lossy().to_string());
+    jstring_or_null(&env, created)
+}
+
+fn jstring_or_null(env: &JNIEnv, value: Option<String>) -> jstring {
+    match value {
+        Some(text) => match env.new_string(text) {
+            Ok(s) => s.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        },
+        None => std::ptr::null_mut(),
     }
 }

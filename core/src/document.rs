@@ -38,7 +38,11 @@ pub struct ActiveStroke {
 pub struct Document {
     pub width: u32,
     pub height: u32,
+    pub dpi: u32,
     pub bg_color: u32,
+    /// Per-canvas stroke stabilizer strength (0.0 ~ 1.0), persisted with the
+    /// project file (FR-205 "按画布独立记忆").
+    pub stabilizer_level: f32,
     /// Bottom -> top. Index 0 is always the locked paper background layer.
     pub layers: Vec<Layer>,
     pub active_layer_id: u32,
@@ -50,15 +54,22 @@ pub struct Document {
 
 impl Document {
     pub fn new(width: u32, height: u32, bg_color: u32) -> Self {
+        Self::new_with_dpi(width, height, bg_color, 300)
+    }
+
+    pub fn new_with_dpi(width: u32, height: u32, bg_color: u32, dpi: u32) -> Self {
         let width = width.clamp(64, 4096);
         let height = height.clamp(64, 4096);
+        let dpi = dpi.clamp(36, 600);
         let background = Layer::new_background(BACKGROUND_LAYER_ID, bg_color);
         let first = Layer::new_paint_layer(FIRST_PAINT_LAYER_ID, "图层 1".to_string());
         let active_layer_id = first.id;
         Self {
             width,
             height,
+            dpi,
             bg_color,
+            stabilizer_level: 0.0,
             layers: vec![background, first],
             active_layer_id,
             next_layer_id: FIRST_PAINT_LAYER_ID + 1,
@@ -71,7 +82,9 @@ impl Document {
     pub fn from_loaded(
         width: u32,
         height: u32,
+        dpi: u32,
         bg_color: u32,
+        stabilizer_level: f32,
         layers: Vec<Layer>,
         active_layer_id: u32,
         next_layer_id: u32,
@@ -80,7 +93,13 @@ impl Document {
         Self {
             width,
             height,
+            dpi: dpi.clamp(36, 600),
             bg_color,
+            stabilizer_level: if stabilizer_level.is_finite() {
+                stabilizer_level.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             layers,
             active_layer_id,
             next_layer_id,
@@ -495,88 +514,193 @@ impl Document {
         self.history.trim_to(TRIM_UNDO_STEPS);
     }
 
+    // ----------------------------------------------------------------- sampling
+
+    /// CPU composite of a single canvas pixel, returned as straight
+    /// RGBA8888. Fallback for the GPU eyedropper (and used by unit tests).
+    pub fn composite_pixel_rgba(&self, x: i32, y: i32) -> Option<[u8; 4]> {
+        if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
+            return None;
+        }
+        let mut out = [0f32; 4];
+        for layer in &self.layers {
+            if !layer.is_visible || layer.opacity <= 0.0 {
+                continue;
+            }
+            let lo = layer.opacity.clamp(0.0, 1.0);
+            if layer.is_background {
+                let [r, g, b, a] = argb_to_rgba(layer.solid_color);
+                let sa = (a as f32 / 255.0) * lo;
+                if sa <= 0.0 {
+                    continue;
+                }
+                blend_premul_f32(
+                    &mut out,
+                    r as f32 * sa,
+                    g as f32 * sa,
+                    b as f32 * sa,
+                    sa,
+                );
+                continue;
+            }
+            let coord = TileCoord::from_canvas_px(x, y);
+            let Some(arc) = layer.tiles.get(&coord) else {
+                continue;
+            };
+            let lx = (x - coord.x * TILE_SIZE_I32) as usize;
+            let ly = (y - coord.y * TILE_SIZE_I32) as usize;
+            let off = TileData::pixel_offset(lx, ly);
+            let a = arc.pixels[off + 3] as f32 / 255.0;
+            if a <= 0.0 {
+                continue;
+            }
+            blend_premul_f32(
+                &mut out,
+                arc.pixels[off] as f32 * lo,
+                arc.pixels[off + 1] as f32 * lo,
+                arc.pixels[off + 2] as f32 * lo,
+                a * lo,
+            );
+        }
+        let a = out[3];
+        let (r, g, b) = if a <= 0.0 {
+            (0.0, 0.0, 0.0)
+        } else {
+            (out[0] / a, out[1] / a, out[2] / a)
+        };
+        Some([
+            r.clamp(0.0, 255.0) as u8,
+            g.clamp(0.0, 255.0) as u8,
+            b.clamp(0.0, 255.0) as u8,
+            (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        ])
+    }
+
+    /// 3x3 mean eyedropper sample in canvas space (FR-206 accuracy fallback).
+    /// Returns a straight ARGB8888 colour, or None when the point is outside
+    /// the canvas.
+    pub fn sample_canvas_argb(&self, cx: i32, cy: i32) -> Option<u32> {
+        if cx < 0 || cy < 0 || cx >= self.width as i32 || cy >= self.height as i32 {
+            return None;
+        }
+        let mut acc = [0f32; 3];
+        let mut n = 0f32;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                if let Some(px) = self.composite_pixel_rgba(cx + dx, cy + dy) {
+                    acc[0] += px[0] as f32;
+                    acc[1] += px[1] as f32;
+                    acc[2] += px[2] as f32;
+                    n += 1.0;
+                }
+            }
+        }
+        if n <= 0.0 {
+            return None;
+        }
+        let r = (acc[0] / n + 0.5).clamp(0.0, 255.0) as u32;
+        let g = (acc[1] / n + 0.5).clamp(0.0, 255.0) as u32;
+        let b = (acc[2] / n + 0.5).clamp(0.0, 255.0) as u32;
+        Some(0xFF00_0000 | (r << 16) | (g << 8) | b)
+    }
+
     // ----------------------------------------------------------------- export
 
     /// Composites all visible layers bottom -> top into a straight-alpha
     /// RGBA8888 buffer of width * height * 4 bytes (for PNG encoding).
     pub fn composite_rgba(&self) -> Vec<u8> {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        // Premultiplied RGBA bytes.
-        let mut out = vec![0u8; w * h * 4];
-
-        for layer in &self.layers {
-            if !layer.is_visible {
-                continue;
-            }
-            let layer_opacity = layer.opacity.clamp(0.0, 1.0);
-            if layer_opacity <= 0.0 {
-                continue;
-            }
-            if layer.is_background {
-                let [r, g, b, a] = argb_to_rgba(layer.solid_color);
-                let sa = (a as f32 / 255.0) * layer_opacity;
-                if sa <= 0.0 {
-                    continue;
-                }
-                let sr = r as f32 * sa;
-                let sg = g as f32 * sa;
-                let sb = b as f32 * sa;
-                for px in out.chunks_exact_mut(4) {
-                    blend_premul(px, sr, sg, sb, sa);
-                }
-                continue;
-            }
-
-            for (coord, arc) in &layer.tiles {
-                let ox = coord.x * TILE_SIZE_I32;
-                let oy = coord.y * TILE_SIZE_I32;
-                let tile = &arc.pixels;
-                for ly in 0..TILE_SIZE {
-                    let py = oy + ly as i32;
-                    if py < 0 || py >= h as i32 {
-                        continue;
-                    }
-                    let row_dst = (py as usize) * w * 4;
-                    for lx in 0..TILE_SIZE {
-                        let px_x = ox + lx as i32;
-                        if px_x < 0 || px_x >= w as i32 {
-                            continue;
-                        }
-                        let toff = (ly * TILE_SIZE + lx) * 4;
-                        let a = tile[toff + 3] as f32 / 255.0;
-                        if a <= 0.0 {
-                            continue;
-                        }
-                        let sr = tile[toff] as f32 * layer_opacity;
-                        let sg = tile[toff + 1] as f32 * layer_opacity;
-                        let sb = tile[toff + 2] as f32 * layer_opacity;
-                        let sa = a * layer_opacity;
-                        let doff = row_dst + (px_x as usize) * 4;
-                        blend_premul(&mut out[doff..doff + 4], sr, sg, sb, sa);
-                    }
-                }
-            }
-        }
-
-        // Premultiplied -> straight alpha for PNG storage.
-        for px in out.chunks_exact_mut(4) {
-            let a = px[3];
-            if a == 0 {
-                px[0] = 0;
-                px[1] = 0;
-                px[2] = 0;
-            } else if a < 255 {
-                let af = a as f32;
-                px[0] = ((px[0] as f32 * 255.0) / af + 0.5).min(255.0) as u8;
-                px[1] = ((px[1] as f32 * 255.0) / af + 0.5).min(255.0) as u8;
-                px[2] = ((px[2] as f32 * 255.0) / af + 0.5).min(255.0) as u8;
-            }
-        }
-        out
+        composite_layers_rgba(&self.layers, self.width, self.height)
     }
 }
 
+/// Composites the given layer stack (bottom -> top) into a straight-alpha
+/// RGBA8888 buffer. Shared by PNG export, the gallery thumbnail generator and
+/// the CPU eyedropper fallback.
+pub fn composite_layers_rgba(layers: &[Layer], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    // Premultiplied RGBA bytes.
+    let mut out = vec![0u8; w * h * 4];
+
+    for layer in layers {
+        if !layer.is_visible {
+            continue;
+        }
+        let layer_opacity = layer.opacity.clamp(0.0, 1.0);
+        if layer_opacity <= 0.0 {
+            continue;
+        }
+        if layer.is_background {
+            let [r, g, b, a] = argb_to_rgba(layer.solid_color);
+            let sa = (a as f32 / 255.0) * layer_opacity;
+            if sa <= 0.0 {
+                continue;
+            }
+            let sr = r as f32 * sa;
+            let sg = g as f32 * sa;
+            let sb = b as f32 * sa;
+            for px in out.chunks_exact_mut(4) {
+                blend_premul(px, sr, sg, sb, sa);
+            }
+            continue;
+        }
+
+        for (coord, arc) in &layer.tiles {
+            let ox = coord.x * TILE_SIZE_I32;
+            let oy = coord.y * TILE_SIZE_I32;
+            let tile = &arc.pixels;
+            for ly in 0..TILE_SIZE {
+                let py = oy + ly as i32;
+                if py < 0 || py >= h as i32 {
+                    continue;
+                }
+                let row_dst = (py as usize) * w * 4;
+                for lx in 0..TILE_SIZE {
+                    let px_x = ox + lx as i32;
+                    if px_x < 0 || px_x >= w as i32 {
+                        continue;
+                    }
+                    let toff = (ly * TILE_SIZE + lx) * 4;
+                    let a = tile[toff + 3] as f32 / 255.0;
+                    if a <= 0.0 {
+                        continue;
+                    }
+                    let sr = tile[toff] as f32 * layer_opacity;
+                    let sg = tile[toff + 1] as f32 * layer_opacity;
+                    let sb = tile[toff + 2] as f32 * layer_opacity;
+                    let sa = a * layer_opacity;
+                    let doff = row_dst + (px_x as usize) * 4;
+                    blend_premul(&mut out[doff..doff + 4], sr, sg, sb, sa);
+                }
+            }
+        }
+    }
+
+    // Premultiplied -> straight alpha for PNG storage.
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            let af = a as f32;
+            px[0] = ((px[0] as f32 * 255.0) / af + 0.5).min(255.0) as u8;
+            px[1] = ((px[1] as f32 * 255.0) / af + 0.5).min(255.0) as u8;
+            px[2] = ((px[2] as f32 * 255.0) / af + 0.5).min(255.0) as u8;
+        }
+    }
+    out
+}
+
+#[inline]
+fn blend_premul_f32(dst: &mut [f32; 4], sr: f32, sg: f32, sb: f32, sa: f32) {
+    let inv = 1.0 - sa;
+    dst[0] = sr + dst[0] * inv;
+    dst[1] = sg + dst[1] * inv;
+    dst[2] = sb + dst[2] * inv;
+    dst[3] = sa + dst[3] * inv;
+}
 #[inline]
 fn blend_premul(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32) {
     let inv = 1.0 - sa;
