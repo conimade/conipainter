@@ -71,7 +71,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
     val state = controller.state
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val drawerHeight = maxHeight * 0.45f
+    val drawerHeight = maxHeight * 0.50f
     val brushDrawerHeight = maxHeight * 0.40f
     var exportMenuOpen by remember { mutableStateOf(false) }
 

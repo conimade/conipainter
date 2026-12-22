@@ -530,7 +530,10 @@ fn project_v2_roundtrip_thumbnail_and_rename() {
 
     let bytes = std::fs::read(&path).unwrap();
     assert_eq!(&bytes[0..8], b"CONIPROJ");
-    assert_eq!(u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 1);
+    assert_eq!(
+        u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        project_v2::PROJECT_VERSION
+    );
 
     let thumb = project_v2::read_thumbnail(&path).unwrap();
     assert!(thumb.len() > 100);

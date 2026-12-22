@@ -5,7 +5,8 @@
 use crate::engine::{self, EngineCmd};
 use jni::objects::{JObject, JString};
 use jni::sys::{
-    jboolean, jbyteArray, jfloat, jfloatArray, jint, jlong, jstring, JNI_FALSE, JNI_TRUE,
+    jboolean, jbyteArray, jfloat, jfloatArray, jint, jintArray, jlong, jstring, JNI_FALSE,
+    JNI_TRUE,
 };
 use jni::JNIEnv;
 
@@ -260,6 +261,159 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetB
     argb_color: jint,
 ) {
     let _ = engine::send_cmd(EngineCmd::SetBackgroundColor(argb_color as u32));
+}
+
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetLayerBlendMode(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+    blend_mode: jint,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::SetLayerBlendMode {
+            id: layer_id.max(0) as u32,
+            mode: blend_mode.max(0) as u32,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativePreviewLayerBlendMode(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+    blend_mode: jint,
+) {
+    let _ = engine::send_cmd(EngineCmd::PreviewLayerBlendMode {
+        id: layer_id.max(0) as u32,
+        mode: blend_mode.max(0) as u32,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeCancelLayerBlendPreview(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+) {
+    let _ = engine::send_cmd(EngineCmd::CancelLayerBlendPreview {
+        id: layer_id.max(0) as u32,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetLayerAlphaLocked(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+    locked: jboolean,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::SetLayerAlphaLocked {
+            id: layer_id.max(0) as u32,
+            locked: locked != JNI_FALSE,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeMoveLayer(
+    _env: JNIEnv,
+    _this: JObject,
+    from_index: jint,
+    to_index: jint,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::MoveLayer {
+            from_index: from_index.max(0) as u32,
+            to_index: to_index.max(0) as u32,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeDuplicateLayer(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+) -> jint {
+    engine::send_sync(|reply| EngineCmd::DuplicateLayer {
+        id: layer_id.max(0) as u32,
+        reply,
+    })
+    .unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeMergeLayerDown(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::MergeLayerDown {
+            id: layer_id.max(0) as u32,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeMergeVisibleLayers(
+    _env: JNIEnv,
+    _this: JObject,
+) -> jboolean {
+    jbool(engine::send_sync(|reply| EngineCmd::MergeVisibleLayers { reply }).unwrap_or(false))
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeClearLayer(
+    _env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+) -> jboolean {
+    jbool(
+        engine::send_sync(|reply| EngineCmd::ClearLayer {
+            id: layer_id.max(0) as u32,
+            reply,
+        })
+        .unwrap_or(false),
+    )
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeRenderLayerThumbnail(
+    env: JNIEnv,
+    _this: JObject,
+    layer_id: jint,
+    size_px: jint,
+) -> jintArray {
+    let pixels = engine::send_sync(|reply| EngineCmd::RenderLayerThumbnail {
+        layer_id: layer_id.max(0) as u32,
+        size_px: size_px.max(0) as u32,
+        reply,
+    })
+    .unwrap_or_default();
+    if pixels.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let arr = match env.new_int_array(pixels.len() as i32) {
+        Ok(a) => a,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    if env.set_int_array_region(&arr, 0, &pixels).is_err() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
 }
 
 #[no_mangle]

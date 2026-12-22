@@ -9,6 +9,7 @@
 //! - offscreen FBO eyedropper (glReadPixels 3x3)
 //! - Android JNI bridge + dedicated render thread (EGL / OpenGL ES 3.2 via glow)
 
+pub mod blend;
 pub mod brush;
 pub mod brush_preset;
 pub mod document;
@@ -34,3 +35,6 @@ mod tests;
 
 #[cfg(test)]
 mod tests_v03;
+
+#[cfg(test)]
+mod tests_v04;

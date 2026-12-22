@@ -95,6 +95,92 @@ void main() {
 }
 "#;
 
+const BLEND_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform highp sampler2D uDst;
+uniform highp sampler2D uSrc;
+uniform float uLayerOpacity;
+uniform int uBlendMode;
+out vec4 outColor;
+
+float lum(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+float sat(vec3 c) { return max(max(c.r, c.g), c.b) - min(min(c.r, c.g), c.b); }
+vec3 clip_color(vec3 c) {
+    float l = lum(c);
+    float n = min(min(c.r, c.g), c.b);
+    float x = max(max(c.r, c.g), c.b);
+    if (n < 0.0 && l - n > 1e-8) {
+        c = l + ((c - l) * l) / (l - n);
+    }
+    if (x > 1.0 && x - l > 1e-8) {
+        c = l + ((c - l) * (1.0 - l)) / (x - l);
+    }
+    return c;
+}
+vec3 set_lum(vec3 c, float l) { return clip_color(c + vec3(l - lum(c))); }
+vec3 set_sat(vec3 c, float s) {
+    float mn = min(min(c.r, c.g), c.b);
+    float mx = max(max(c.r, c.g), c.b);
+    if (mx - mn <= 1e-6 || s <= 0.0) return vec3(0.0);
+    float scale = s / (mx - mn);
+    return clamp((c - vec3(mn)) * scale, 0.0, 1.0);
+}
+float overlay_ch(float b, float s) {
+    return b < 0.5 ? 2.0 * b * s : 1.0 - 2.0 * (1.0 - b) * (1.0 - s);
+}
+float hard_light_ch(float b, float s) {
+    return s < 0.5 ? 2.0 * b * s : 1.0 - 2.0 * (1.0 - b) * (1.0 - s);
+}
+float soft_light_ch(float b, float s) {
+    if (s < 0.5) {
+        return b - (1.0 - 2.0 * s) * b * (1.0 - b);
+    }
+    return b + (2.0 * s - 1.0) * (sqrt(b) - b);
+}
+float color_dodge_ch(float b, float s) {
+    if (b <= 0.0) return 0.0;
+    if (s >= 1.0) return 1.0;
+    return min(1.0, b / (1.0 - s));
+}
+float color_burn_ch(float b, float s) {
+    if (b >= 1.0) return 1.0;
+    if (s <= 0.0) return 0.0;
+    return 1.0 - min(1.0, (1.0 - b) / s);
+}
+vec3 blend_rgb(int mode, vec3 cb, vec3 cs) {
+    if (mode == 1) return cb * cs;
+    if (mode == 2) return 1.0 - (1.0 - cb) * (1.0 - cs);
+    if (mode == 3) return vec3(overlay_ch(cb.r, cs.r), overlay_ch(cb.g, cs.g), overlay_ch(cb.b, cs.b));
+    if (mode == 4) return vec3(soft_light_ch(cb.r, cs.r), soft_light_ch(cb.g, cs.g), soft_light_ch(cb.b, cs.b));
+    if (mode == 5) return vec3(hard_light_ch(cb.r, cs.r), hard_light_ch(cb.g, cs.g), hard_light_ch(cb.b, cs.b));
+    if (mode == 6) return min(cb, cs);
+    if (mode == 7) return max(cb, cs);
+    if (mode == 8) return vec3(color_dodge_ch(cb.r, cs.r), color_dodge_ch(cb.g, cs.g), color_dodge_ch(cb.b, cs.b));
+    if (mode == 9) return vec3(color_burn_ch(cb.r, cs.r), color_burn_ch(cb.g, cs.g), color_burn_ch(cb.b, cs.b));
+    if (mode == 10) return abs(cb - cs);
+    if (mode == 11) return set_lum(set_sat(cs, sat(cb)), lum(cb));
+    if (mode == 12) return set_lum(set_sat(cb, sat(cs)), lum(cb));
+    return cs;
+}
+void main() {
+    vec4 dst = texture(uDst, vUv);
+    vec4 src = texture(uSrc, vUv) * uLayerOpacity;
+    float sa = src.a;
+    if (sa <= 1e-5) {
+        outColor = dst;
+        return;
+    }
+    float da = dst.a;
+    vec3 cs = clamp(src.rgb / sa, 0.0, 1.0);
+    vec3 cb = da > 1e-5 ? clamp(dst.rgb / da, 0.0, 1.0) : vec3(0.0);
+    vec3 blended = blend_rgb(uBlendMode, cb, cs);
+    vec3 rgb = sa * (1.0 - da) * cs + sa * da * blended + (1.0 - sa) * dst.rgb;
+    float alpha = sa + da * (1.0 - sa);
+    outColor = vec4(rgb, alpha);
+}
+"#;
+
 fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> Result<glow::Program, String> {
     unsafe {
         let vs = gl.create_shader(glow::VERTEX_SHADER)?;
@@ -132,6 +218,63 @@ fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> Result<glo
     }
 }
 
+unsafe fn create_render_target(
+    gl: &glow::Context,
+    w: i32,
+    h: i32,
+) -> Result<(glow::Framebuffer, glow::Texture), String> {
+    let tex = gl.create_texture()?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    gl.tex_image_2d(
+        glow::TEXTURE_2D,
+        0,
+        glow::RGBA as i32,
+        w,
+        h,
+        0,
+        glow::RGBA,
+        glow::UNSIGNED_BYTE,
+        None,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MIN_FILTER,
+        glow::LINEAR as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_MAG_FILTER,
+        glow::LINEAR as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_WRAP_S,
+        glow::CLAMP_TO_EDGE as i32,
+    );
+    gl.tex_parameter_i32(
+        glow::TEXTURE_2D,
+        glow::TEXTURE_WRAP_T,
+        glow::CLAMP_TO_EDGE as i32,
+    );
+    let fbo = gl.create_framebuffer()?;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+    gl.framebuffer_texture_2d(
+        glow::FRAMEBUFFER,
+        glow::COLOR_ATTACHMENT0,
+        glow::TEXTURE_2D,
+        Some(tex),
+        0,
+    );
+    let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    if status != glow::FRAMEBUFFER_COMPLETE {
+        gl.delete_framebuffer(fbo);
+        gl.delete_texture(tex);
+        return Err(format!("offscreen framebuffer incomplete: 0x{:x}", status));
+    }
+    Ok((fbo, tex))
+}
+
 /// OpenGL ES 3.2 renderer running on the dedicated Rust render thread.
 /// Holds the EGL window surface created from the Kotlin SurfaceView's
 /// ANativeWindow plus per-tile GPU texture cache.
@@ -146,9 +289,15 @@ pub struct Renderer {
     color_prog: glow::Program,
     checker_prog: glow::Program,
     blit_prog: glow::Program,
-    /// Offscreen composite target (Stage 2). All scene drawing goes here so
-    /// the eyedropper can glReadPixels exact on-screen colours.
+    blend_prog: glow::Program,
+    /// Offscreen composite ping-pong targets (A/B, Stage 2). All scene
+    /// drawing goes into one of them so the eyedropper can glReadPixels exact
+    /// on-screen colours and blend modes can read/modify the destination.
     fbo: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
+    fbo_b: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
+    /// Isolated single-layer target used as the blend shader source.
+    layer_fbo: Option<(glow::Framebuffer, glow::Texture, i32, i32)>,
+    front_is_b: bool,
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     gpu_tiles: HashMap<(u32, TileCoord), GpuTile>,
@@ -222,11 +371,12 @@ impl Renderer {
             }
         };
 
-        let result: Result<(glow::Program, glow::Program, glow::Program, glow::Program, glow::VertexArray, glow::Buffer), String> = (|| unsafe {
+        let result: Result<(glow::Program, glow::Program, glow::Program, glow::Program, glow::Program, glow::VertexArray, glow::Buffer), String> = (|| unsafe {
             let tile_prog = compile_program(&gl, TILE_VS, TILE_FS)?;
             let color_prog = compile_program(&gl, COLOR_VS, COLOR_FS)?;
             let checker_prog = compile_program(&gl, CHECKER_VS, CHECKER_FS)?;
             let blit_prog = compile_program(&gl, BLIT_VS, BLIT_FS)?;
+            let blend_prog = compile_program(&gl, BLIT_VS, BLEND_FS)?;
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
             gl.bind_vertex_array(Some(vao));
@@ -242,11 +392,11 @@ impl Renderer {
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-            Ok((tile_prog, color_prog, checker_prog, blit_prog, vao, vbo))
+            Ok((tile_prog, color_prog, checker_prog, blit_prog, blend_prog, vao, vbo))
         })();
 
         match result {
-            Ok((tile_prog, color_prog, checker_prog, blit_prog, vao, vbo)) => Ok(Self {
+            Ok((tile_prog, color_prog, checker_prog, blit_prog, blend_prog, vao, vbo)) => Ok(Self {
                 egl,
                 display,
                 context,
@@ -257,7 +407,11 @@ impl Renderer {
                 color_prog,
                 checker_prog,
                 blit_prog,
+                blend_prog,
                 fbo: None,
+                fbo_b: None,
+                layer_fbo: None,
+                front_is_b: false,
                 vao,
                 vbo,
                 gpu_tiles: HashMap::new(),
@@ -308,72 +462,31 @@ impl Renderer {
         }
     }
 
-    /// (Re)creates the offscreen composite target at surface resolution.
+    /// (Re)creates the offscreen ping-pong + layer targets at surface size.
     fn ensure_fbo(&mut self) -> Result<(), String> {
         let w = self.surface_w.max(1);
         let h = self.surface_h.max(1);
         if let Some((_, _, fw, fh)) = self.fbo {
-            if fw == w && fh == h {
+            if fw == w && fh == h && self.fbo_b.is_some() && self.layer_fbo.is_some() {
                 return Ok(());
             }
         }
         unsafe {
-            if let Some((fbo, tex, _, _)) = self.fbo.take() {
-                self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                self.gl.delete_framebuffer(fbo);
-                self.gl.delete_texture(tex);
-            }
-            let tex = self.gl.create_texture()?;
-            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            self.gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA as i32,
-                w,
-                h,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                None,
-            );
-            self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MIN_FILTER,
-                glow::LINEAR as i32,
-            );
-            self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_MAG_FILTER,
-                glow::LINEAR as i32,
-            );
-            self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_S,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            self.gl.tex_parameter_i32(
-                glow::TEXTURE_2D,
-                glow::TEXTURE_WRAP_T,
-                glow::CLAMP_TO_EDGE as i32,
-            );
-            let fbo = self.gl.create_framebuffer()?;
-            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-            self.gl.framebuffer_texture_2d(
-                glow::FRAMEBUFFER,
-                glow::COLOR_ATTACHMENT0,
-                glow::TEXTURE_2D,
-                Some(tex),
-                0,
-            );
-            let status = self.gl.check_framebuffer_status(glow::FRAMEBUFFER);
             self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            self.gl.bind_texture(glow::TEXTURE_2D, None);
-            if status != glow::FRAMEBUFFER_COMPLETE {
-                self.gl.delete_framebuffer(fbo);
-                self.gl.delete_texture(tex);
-                return Err(format!("offscreen framebuffer incomplete: 0x{:x}", status));
+            for slot in [&mut self.fbo, &mut self.fbo_b, &mut self.layer_fbo] {
+                if let Some((fbo, tex, _, _)) = slot.take() {
+                    self.gl.delete_framebuffer(fbo);
+                    self.gl.delete_texture(tex);
+                }
             }
-            self.fbo = Some((fbo, tex, w, h));
+            let (a_fbo, a_tex) = create_render_target(&self.gl, w, h)?;
+            let (b_fbo, b_tex) = create_render_target(&self.gl, w, h)?;
+            let (l_fbo, l_tex) = create_render_target(&self.gl, w, h)?;
+            self.fbo = Some((a_fbo, a_tex, w, h));
+            self.fbo_b = Some((b_fbo, b_tex, w, h));
+            self.layer_fbo = Some((l_fbo, l_tex, w, h));
+            self.front_is_b = false;
+            self.gl.bind_texture(glow::TEXTURE_2D, None);
         }
         Ok(())
     }
@@ -382,7 +495,11 @@ impl Renderer {
     /// surface coordinate from the composite FBO and returns straight
     /// ARGB8888. None when the offscreen target is unavailable.
     pub fn sample_screen(&self, screen_x: f32, screen_y: f32) -> Option<u32> {
-        let (fbo, _, w, h) = self.fbo?;
+        let (fbo, _, w, h) = if self.front_is_b {
+            self.fbo_b?
+        } else {
+            self.fbo?
+        };
         if w < 3 || h < 3 {
             return None;
         }
@@ -436,13 +553,24 @@ impl Renderer {
         if viewport.view_w <= 0.0 || viewport.view_h <= 0.0 {
             return Ok(());
         }
-        let use_fbo = match self.ensure_fbo() {
-            Ok(()) => true,
-            Err(err) => {
-                log::warn!("eyedropper FBO unavailable, rendering direct: {}", err);
-                false
-            }
+        if let Err(err) = self.ensure_fbo() {
+            log::warn!("offscreen FBO unavailable, skip frame: {}", err);
+            return Ok(());
+        }
+        let (fbo_a, tex_a) = match self.fbo {
+            Some((f, t, _, _)) => (f, t),
+            None => return Ok(()),
         };
+        let (fbo_b, tex_b) = match self.fbo_b {
+            Some((f, t, _, _)) => (f, t),
+            None => return Ok(()),
+        };
+        let (layer_fbo, layer_tex) = match self.layer_fbo {
+            Some((f, t, _, _)) => (f, t),
+            None => return Ok(()),
+        };
+        let sw = self.surface_w;
+        let sh = self.surface_h;
         let gl = &self.gl;
         let gpu_tiles = &mut self.gpu_tiles;
         let canvas_w = doc.width;
@@ -450,12 +578,9 @@ impl Renderer {
         let mvp = viewport.mvp(canvas_w, canvas_h).to_cols_array();
 
         unsafe {
-            if use_fbo {
-                if let Some((fbo, _, _, _)) = self.fbo {
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                }
-            }
-            gl.viewport(0, 0, self.surface_w, self.surface_h);
+            // ---- Stage 1: viewport backdrop + paper into composite A
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo_a));
+            gl.viewport(0, 0, sw, sh);
             gl.disable(glow::DEPTH_TEST);
             gl.disable(glow::CULL_FACE);
             gl.disable(glow::SCISSOR_TEST);
@@ -464,22 +589,19 @@ impl Renderer {
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             gl.active_texture(glow::TEXTURE0);
-
-            // ---- Stage 3: viewport backdrop (checkerboard outside canvas)
             gl.bind_vertex_array(Some(self.vao));
+
             gl.use_program(Some(self.checker_prog));
             let loc_cell = gl.get_uniform_location(self.checker_prog, "uCell");
             gl.uniform_1_f32(loc_cell.as_ref(), 28.0);
             gl.draw_arrays(glow::TRIANGLES, 0, 6);
 
-            // ---- Canvas frame + background paper + layer tiles
             gl.use_program(Some(self.color_prog));
             let loc_c_mvp = gl.get_uniform_location(self.color_prog, "uMvp");
             let loc_c_rect = gl.get_uniform_location(self.color_prog, "uRect");
             let loc_c_color = gl.get_uniform_location(self.color_prog, "uColor");
             gl.uniform_matrix_4_f32_slice(loc_c_mvp.as_ref(), false, &mvp);
 
-            // Subtle frame just outside the canvas bounds.
             let border = 6.0_f32;
             gl.uniform_4_f32(
                 loc_c_rect.as_ref(),
@@ -512,23 +634,31 @@ impl Renderer {
                 }
             }
 
-            // ---- Stage 2: tile composite (premultiplied source-over)
-            gl.use_program(Some(self.tile_prog));
-            let loc_t_mvp = gl.get_uniform_location(self.tile_prog, "uMvp");
-            let loc_t_rect = gl.get_uniform_location(self.tile_prog, "uRect");
-            let loc_t_opacity = gl.get_uniform_location(self.tile_prog, "uOpacity");
-            let loc_t_tex = gl.get_uniform_location(self.tile_prog, "uTex");
-            gl.uniform_matrix_4_f32_slice(loc_t_mvp.as_ref(), false, &mvp);
-            gl.uniform_1_i32(loc_t_tex.as_ref(), 0);
-
+            // ---- Stage 2: per-layer FBO -> GLSL blend Ping-Pong
+            let mut front_is_b = false;
             for layer in doc.layers.iter() {
                 if layer.is_background || !layer.is_visible || layer.opacity <= 0.0 {
                     continue;
                 }
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(layer_fbo));
+                gl.viewport(0, 0, sw, sh);
+                gl.clear_color(0.0, 0.0, 0.0, 0.0);
+                gl.clear(glow::COLOR_BUFFER_BIT);
+                gl.enable(glow::BLEND);
+                gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                gl.active_texture(glow::TEXTURE0);
+                gl.use_program(Some(self.tile_prog));
+                let loc_t_mvp = gl.get_uniform_location(self.tile_prog, "uMvp");
+                let loc_t_rect = gl.get_uniform_location(self.tile_prog, "uRect");
+                let loc_t_opacity = gl.get_uniform_location(self.tile_prog, "uOpacity");
+                let loc_t_tex = gl.get_uniform_location(self.tile_prog, "uTex");
+                gl.uniform_matrix_4_f32_slice(loc_t_mvp.as_ref(), false, &mvp);
+                gl.uniform_1_i32(loc_t_tex.as_ref(), 0);
+                gl.uniform_1_f32(loc_t_opacity.as_ref(), 1.0);
+
                 for (coord, arc) in &layer.tiles {
                     let x = coord.x as f32 * TILE_SIZE_I32 as f32;
                     let y = coord.y as f32 * TILE_SIZE_I32 as f32;
-                    // Viewport culling: skip tiles outside the visible rect.
                     if !viewport.canvas_rect_visible(
                         x,
                         y,
@@ -607,31 +737,53 @@ impl Renderer {
                         TILE_SIZE as f32,
                         TILE_SIZE as f32,
                     );
-                    gl.uniform_1_f32(loc_t_opacity.as_ref(), layer.opacity);
                     gl.draw_arrays(glow::TRIANGLES, 0, 6);
                 }
-            }
 
+                // Blend this layer over the running composite into the other
+                // ping-pong target, using the same formula as blend.rs.
+                // front_is_b selects where the running composite currently
+                // lives: read that texture as uDst and write the other one.
+                let (dst_fbo, src_tex) = if front_is_b {
+                    (fbo_a, tex_b)
+                } else {
+                    (fbo_b, tex_a)
+                };
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(dst_fbo));
+                gl.viewport(0, 0, sw, sh);
+                gl.disable(glow::BLEND);
+                gl.use_program(Some(self.blend_prog));
+                gl.active_texture(glow::TEXTURE0);
+                gl.bind_texture(glow::TEXTURE_2D, Some(src_tex));
+                let loc_b_dst = gl.get_uniform_location(self.blend_prog, "uDst");
+                gl.uniform_1_i32(loc_b_dst.as_ref(), 0);
+                gl.active_texture(glow::TEXTURE1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(layer_tex));
+                let loc_b_src = gl.get_uniform_location(self.blend_prog, "uSrc");
+                gl.uniform_1_i32(loc_b_src.as_ref(), 1);
+                let loc_b_op = gl.get_uniform_location(self.blend_prog, "uLayerOpacity");
+                gl.uniform_1_f32(loc_b_op.as_ref(), layer.opacity);
+                let loc_b_mode = gl.get_uniform_location(self.blend_prog, "uBlendMode");
+                gl.uniform_1_i32(loc_b_mode.as_ref(), layer.blend_mode.as_u32() as i32);
+                gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                gl.active_texture(glow::TEXTURE0);
+                front_is_b = !front_is_b;
+            }
+            self.front_is_b = front_is_b;
+
+            // ---- Stage 3: blit the final composite to the window surface
+            let front_tex = if front_is_b { tex_b } else { tex_a };
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, sw, sh);
+            gl.disable(glow::BLEND);
+            gl.use_program(Some(self.blit_prog));
+            let loc_blit = gl.get_uniform_location(self.blit_prog, "uTex");
+            gl.uniform_1_i32(loc_blit.as_ref(), 0);
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(front_tex));
+            gl.draw_arrays(glow::TRIANGLES, 0, 6);
             gl.bind_vertex_array(None);
             gl.bind_texture(glow::TEXTURE_2D, None);
-
-            // ---- Stage 3: blit the composite FBO to the window surface
-            if use_fbo {
-                if let Some((_, fbo_tex, fw, fh)) = self.fbo {
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                    gl.viewport(0, 0, fw, fh);
-                    gl.disable(glow::BLEND);
-                    gl.use_program(Some(self.blit_prog));
-                    gl.active_texture(glow::TEXTURE0);
-                    gl.bind_texture(glow::TEXTURE_2D, Some(fbo_tex));
-                    let loc = gl.get_uniform_location(self.blit_prog, "uTex");
-                    gl.uniform_1_i32(loc.as_ref(), 0);
-                    gl.bind_vertex_array(Some(self.vao));
-                    gl.draw_arrays(glow::TRIANGLES, 0, 6);
-                    gl.bind_vertex_array(None);
-                    gl.bind_texture(glow::TEXTURE_2D, None);
-                }
-            }
 
             // ---- Present to the window surface (vsync via swap)
             self.egl
@@ -648,10 +800,13 @@ impl Drop for Renderer {
         unsafe {
             self.clear_tile_cache();
             let gl = &self.gl;
-            if let Some((fbo, tex, _, _)) = self.fbo.take() {
-                gl.delete_framebuffer(fbo);
-                gl.delete_texture(tex);
+            for slot in [&mut self.fbo, &mut self.fbo_b, &mut self.layer_fbo] {
+                if let Some((fbo, tex, _, _)) = slot.take() {
+                    gl.delete_framebuffer(fbo);
+                    gl.delete_texture(tex);
+                }
             }
+            gl.delete_program(self.blend_prog);
             gl.delete_program(self.blit_prog);
             gl.delete_program(self.tile_prog);
             gl.delete_program(self.color_prog);

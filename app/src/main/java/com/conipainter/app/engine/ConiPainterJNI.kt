@@ -85,4 +85,17 @@ object ConiPainterJNI {
         tolerance: Float,
         sampleAllLayers: Boolean
     ): Int
+
+    // ---------------------------------------------------------- v0.4 layers & blend modes
+
+    @JvmStatic external fun nativeSetLayerBlendMode(layerId: Int, blendMode: Int): Boolean
+    @JvmStatic external fun nativePreviewLayerBlendMode(layerId: Int, blendMode: Int)
+    @JvmStatic external fun nativeCancelLayerBlendPreview(layerId: Int)
+    @JvmStatic external fun nativeSetLayerAlphaLocked(layerId: Int, locked: Boolean): Boolean
+    @JvmStatic external fun nativeMoveLayer(fromIndex: Int, toIndex: Int): Boolean
+    @JvmStatic external fun nativeDuplicateLayer(layerId: Int): Int
+    @JvmStatic external fun nativeMergeLayerDown(layerId: Int): Boolean
+    @JvmStatic external fun nativeMergeVisibleLayers(): Boolean
+    @JvmStatic external fun nativeClearLayer(layerId: Int): Boolean
+    @JvmStatic external fun nativeRenderLayerThumbnail(layerId: Int, sizePx: Int): IntArray?
 }

@@ -15,7 +15,10 @@ data class LayerUi(
     val solidColor: Int,
     val isBackground: Boolean,
     val selected: Boolean,
-    val tileCount: Int
+    val tileCount: Int,
+    val blendMode: Int = 0,
+    val alphaLocked: Boolean = false,
+    val contentRevision: Long = 0
 )
 
 data class UiMessage(val seq: Long, val text: String)
@@ -65,7 +68,7 @@ data class UiState(
     val savedSeq: Long = 0,
     val lastSaveOk: Boolean = true,
     val messages: List<UiMessage> = emptyList(),
-    val maxDrawLayers: Int = 10,
+    val maxDrawLayers: Int = 30,
     val drawLayerCount: Int = 1,
     val loaded: Boolean = false
 )
@@ -111,7 +114,10 @@ class EngineController {
                     solidColor = l.optLong("solidColor", 0xFFFFFFFFL).toInt(),
                     isBackground = l.optBoolean("isBackground", false),
                     selected = l.optBoolean("selected", false),
-                    tileCount = l.optInt("tileCount", 0)
+                    tileCount = l.optInt("tileCount", 0),
+                    blendMode = l.optInt("blendMode", 0),
+                    alphaLocked = l.optBoolean("alphaLocked", false),
+                    contentRevision = l.optLong("contentRevision", 0L)
                 )
             )
         }
@@ -172,7 +178,7 @@ class EngineController {
             savedSeq = o.optLong("savedSeq", 0),
             lastSaveOk = o.optBoolean("lastSaveOk", true),
             messages = messages,
-            maxDrawLayers = o.optInt("maxDrawLayers", 10),
+            maxDrawLayers = o.optInt("maxDrawLayers", 30),
             drawLayerCount = o.optInt("drawLayerCount", 1),
             loaded = true
         )
@@ -366,6 +372,98 @@ class EngineController {
     fun setBackgroundColor(argb: Int) {
         ConiPainterJNI.nativeSetBackgroundColor(argb)
         refresh()
+    }
+
+    // ------------------------------------------------------------ v0.4 layers
+
+    fun setLayerBlendMode(id: Int, mode: Int): Boolean {
+        val ok = ConiPainterJNI.nativeSetLayerBlendMode(id, mode)
+        refresh()
+        return ok
+    }
+
+    /** Live dropdown-scroll preview (no history entry until confirmed). */
+    fun previewLayerBlendMode(id: Int, mode: Int) {
+        try {
+            ConiPainterJNI.nativePreviewLayerBlendMode(id, mode)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** Restores the original blend mode when the picker is dismissed. */
+    fun cancelLayerBlendPreview(id: Int) {
+        try {
+            ConiPainterJNI.nativeCancelLayerBlendPreview(id)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun setLayerAlphaLocked(id: Int, locked: Boolean): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeSetLayerAlphaLocked(id, locked)
+        } catch (_: Throwable) {
+            false
+        }
+        refresh()
+        return ok
+    }
+
+    /** Indices are bottom -> top document indices (background is 0). */
+    fun moveLayer(fromIndex: Int, toIndex: Int): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeMoveLayer(fromIndex, toIndex)
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) refresh()
+        return ok
+    }
+
+    fun duplicateLayer(id: Int): Int {
+        val newId = try {
+            ConiPainterJNI.nativeDuplicateLayer(id)
+        } catch (_: Throwable) {
+            -1
+        }
+        refresh()
+        return newId
+    }
+
+    fun mergeLayerDown(id: Int): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeMergeLayerDown(id)
+        } catch (_: Throwable) {
+            false
+        }
+        refresh()
+        return ok
+    }
+
+    fun mergeVisibleLayers(): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeMergeVisibleLayers()
+        } catch (_: Throwable) {
+            false
+        }
+        refresh()
+        return ok
+    }
+
+    fun clearLayer(id: Int): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeClearLayer(id)
+        } catch (_: Throwable) {
+            false
+        }
+        refresh()
+        return ok
+    }
+
+    /** Cropped, centered straight-ARGB thumbnail (sizePx * sizePx). */
+    fun renderLayerThumbnail(id: Int, sizePx: Int): IntArray? = try {
+        ConiPainterJNI.nativeRenderLayerThumbnail(id, sizePx)
+    } catch (_: Throwable) {
+        null
     }
 
     // ------------------------------------------------------------ viewport

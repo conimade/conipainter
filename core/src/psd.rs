@@ -567,6 +567,8 @@ fn layer_from_straight_rgba(
         name,
         is_visible: visible,
         is_locked: false,
+        alpha_locked: false,
+        blend_mode: crate::layer::BlendMode::Normal,
         opacity: opacity.clamp(0.0, 1.0),
         solid_color: 0,
         is_background: false,

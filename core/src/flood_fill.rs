@@ -984,6 +984,49 @@ fn snapshot_before(layer: &Layer, coord: TileCoord) -> TileSnapshot {
     }
 }
 
+#[inline]
+fn paint_normal(p: &mut [u8], fr: f32, fg: f32, fb: f32, fa: f32, cov: f32) -> bool {
+    let sa = fa * cov;
+    let inv = 1.0 - sa;
+    let nr = (fr * cov + p[0] as f32 * inv + 0.5).min(255.0) as u8;
+    let ng = (fg * cov + p[1] as f32 * inv + 0.5).min(255.0) as u8;
+    let nb = (fb * cov + p[2] as f32 * inv + 0.5).min(255.0) as u8;
+    let na = (fa * cov * 255.0 + p[3] as f32 * inv + 0.5).min(255.0) as u8;
+    if nr != p[0] || ng != p[1] || nb != p[2] || na != p[3] {
+        p[0] = nr;
+        p[1] = ng;
+        p[2] = nb;
+        p[3] = na;
+        true
+    } else {
+        false
+    }
+}
+
+/// v0.4 FR-402: paints RGB only on pixels that already carry alpha > 0 and
+/// forces the original alpha back (transparent pixels stay alpha == 0).
+#[inline]
+fn paint_alpha_locked(p: &mut [u8], fr: f32, fg: f32, fb: f32, fa: f32, cov: f32) -> bool {
+    let ao = p[3];
+    if ao == 0 {
+        return false;
+    }
+    let t = ao as f32 / 255.0;
+    let sa = fa * cov;
+    let inv = 1.0 - sa;
+    let nr = (fr * cov * t + p[0] as f32 * inv + 0.5).min(255.0) as u8;
+    let ng = (fg * cov * t + p[1] as f32 * inv + 0.5).min(255.0) as u8;
+    let nb = (fb * cov * t + p[2] as f32 * inv + 0.5).min(255.0) as u8;
+    if nr != p[0] || ng != p[1] || nb != p[2] {
+        p[0] = nr;
+        p[1] = ng;
+        p[2] = nb;
+        true
+    } else {
+        false
+    }
+}
+
 /// Writes the fill mask into layer using Arc::make_mut COW and returns the
 /// recorded before-snapshots for one HistoryOp::FloodFill step.
 pub fn apply_antialiased_fill(
@@ -994,6 +1037,7 @@ pub fn apply_antialiased_fill(
     if fill.filled_count == 0 {
         return None;
     }
+    let alpha_locked = layer.alpha_locked;
     let [r, g, b, a] = argb_to_rgba(fill_argb);
     let af = a as f32 / 255.0;
     let fr = r as f32 * af;
@@ -1022,9 +1066,48 @@ pub fn apply_antialiased_fill(
     let mut modified = Vec::new();
     let mut touched = Vec::new();
 
+    // Alpha lock: a fill seeded on a fully transparent region has no
+    // paintable pixel in its mask, so it must be a complete no-op.
+    if alpha_locked {
+        let fx0 = fill.min_x as i32;
+        let fx1 = fill.max_x as i32;
+        let fy0 = fill.min_y as i32;
+        let fy1 = fill.max_y as i32;
+        let mut any_target = false;
+        'target: for (coord, arc) in &layer.tiles {
+            let ox = coord.x * TILE_SIZE_I32;
+            let oy = coord.y * TILE_SIZE_I32;
+            let x0 = ox.max(fx0);
+            let x1 = (ox + TILE_SIZE_I32 - 1).min(fx1);
+            let y0 = oy.max(fy0);
+            let y1 = (oy + TILE_SIZE_I32 - 1).min(fy1);
+            if x0 > x1 || y0 > y1 {
+                continue;
+            }
+            for py in y0..=y1 {
+                let row = py as usize * w;
+                for px in x0..=x1 {
+                    if fill.fill_mask[row + px as usize] == 0 {
+                        continue;
+                    }
+                    let lx = (px - ox) as usize;
+                    let ly = (py - oy) as usize;
+                    if arc.pixels[(ly * TILE_SIZE + lx) * 4 + 3] != 0 {
+                        any_target = true;
+                        break 'target;
+                    }
+                }
+            }
+        }
+        if !any_target {
+            return None;
+        }
+    }
+
     // Whole-canvas flat fill fast path: skip per-tile mask scans and insert
     // freshly built uniform tiles in one pass per tile.
-    if fill.full_canvas
+    if !alpha_locked
+        && fill.full_canvas
         && w == fill.tiles_x * TILE_SIZE
         && h == fill.tiles_y * TILE_SIZE
     {
@@ -1087,7 +1170,7 @@ pub fn apply_antialiased_fill(
                         break 'chk;
                     }
                 }
-                if all_one {
+                if !alpha_locked && all_one {
                     let before = match layer.tiles.get(&coord) {
                         Some(arc) => match tile_uniform_color(&arc.pixels) {
                             Some(c) => {
@@ -1154,7 +1237,7 @@ pub fn apply_antialiased_fill(
                         let row = py * w;
                         let mask_start = row + px0;
                         let row_slice = &fill.fill_mask[mask_start..mask_start + row_len];
-                        if row_slice.iter().all(|&m| m == 1) {
+                        if !alpha_locked && row_slice.iter().all(|&m| m == 1) {
                             // Fast row fill: entire row uniform fill colour.
                             let start = (ly * TILE_SIZE + (px0 - ox)) * 4;
                             let end = start + row_len * 4;
@@ -1204,17 +1287,12 @@ pub fn apply_antialiased_fill(
                                     let off = (ly * TILE_SIZE + lx) * 4;
                                     let p = &mut tile.pixels[off..off + 4];
                                     let cov = coverage as f32 / 255.0;
-                                    let sa = fa * cov;
-                                    let inv = 1.0 - sa;
-                                    let nr = ((fr * cov) + p[0] as f32 * inv + 0.5).min(255.0) as u8;
-                                    let ng = ((fg * cov) + p[1] as f32 * inv + 0.5).min(255.0) as u8;
-                                    let nb = ((fb * cov) + p[2] as f32 * inv + 0.5).min(255.0) as u8;
-                                    let na = ((a as f32 * cov) + p[3] as f32 * inv + 0.5).min(255.0) as u8;
-                                    if nr != p[0] || ng != p[1] || nb != p[2] || na != p[3] {
-                                        p[0] = nr;
-                                        p[1] = ng;
-                                        p[2] = nb;
-                                        p[3] = na;
+                                    let did = if alpha_locked {
+                                        paint_alpha_locked(p, fr, fg, fb, fa, cov)
+                                    } else {
+                                        paint_normal(p, fr, fg, fb, fa, cov)
+                                    };
+                                    if did {
                                         changed = true;
                                     }
                                 }
@@ -1249,14 +1327,31 @@ pub fn apply_antialiased_fill(
                         let mut ix = 0usize;
                         while ix < row_len {
                             if row_slice[ix] == 1 {
-                                let run_start = ix;
-                                while ix < row_len && row_slice[ix] == 1 {
+                                if alpha_locked {
+                                    let px = px0 + ix;
+                                    let lx = px - ox;
+                                    let off = (ly * TILE_SIZE + lx) * 4;
+                                    if paint_alpha_locked(
+                                        &mut tile.pixels[off..off + 4],
+                                        fr,
+                                        fg,
+                                        fb,
+                                        fa,
+                                        1.0,
+                                    ) {
+                                        changed = true;
+                                    }
                                     ix += 1;
+                                } else {
+                                    let run_start = ix;
+                                    while ix < row_len && row_slice[ix] == 1 {
+                                        ix += 1;
+                                    }
+                                    let start = (ly * TILE_SIZE + (px0 - ox) + run_start) * 4;
+                                    let end = (ly * TILE_SIZE + (px0 - ox) + ix) * 4;
+                                    write_fill_bytes(&mut tile.pixels[start..end], fill_px);
+                                    changed = true;
                                 }
-                                let start = (ly * TILE_SIZE + (px0 - ox) + run_start) * 4;
-                                let end = (ly * TILE_SIZE + (px0 - ox) + ix) * 4;
-                                write_fill_bytes(&mut tile.pixels[start..end], fill_px);
-                                changed = true;
                             } else {
                                 let px = px0 + ix;
                                 if px >= edge_lo && px <= edge_hi {
@@ -1267,17 +1362,12 @@ pub fn apply_antialiased_fill(
                                         let off = (ly * TILE_SIZE + lx) * 4;
                                         let p = &mut tile.pixels[off..off + 4];
                                         let cov = coverage as f32 / 255.0;
-                                        let sa = fa * cov;
-                                        let inv = 1.0 - sa;
-                                        let nr = ((fr * cov) + p[0] as f32 * inv + 0.5).min(255.0) as u8;
-                                        let ng = ((fg * cov) + p[1] as f32 * inv + 0.5).min(255.0) as u8;
-                                        let nb = ((fb * cov) + p[2] as f32 * inv + 0.5).min(255.0) as u8;
-                                        let na = ((a as f32 * cov) + p[3] as f32 * inv + 0.5).min(255.0) as u8;
-                                        if nr != p[0] || ng != p[1] || nb != p[2] || na != p[3] {
-                                            p[0] = nr;
-                                            p[1] = ng;
-                                            p[2] = nb;
-                                            p[3] = na;
+                                        let did = if alpha_locked {
+                                            paint_alpha_locked(p, fr, fg, fb, fa, cov)
+                                        } else {
+                                            paint_normal(p, fr, fg, fb, fa, cov)
+                                        };
+                                        if did {
                                             changed = true;
                                         }
                                     }
@@ -1304,17 +1394,12 @@ pub fn apply_antialiased_fill(
                             let off = (ly * TILE_SIZE + lx) * 4;
                             let p = &mut tile.pixels[off..off + 4];
                             let cov = coverage as f32 / 255.0;
-                            let sa = fa * cov;
-                            let inv = 1.0 - sa;
-                            let nr = ((fr * cov) + p[0] as f32 * inv + 0.5).min(255.0) as u8;
-                            let ng = ((fg * cov) + p[1] as f32 * inv + 0.5).min(255.0) as u8;
-                            let nb = ((fb * cov) + p[2] as f32 * inv + 0.5).min(255.0) as u8;
-                            let na = ((a as f32 * cov) + p[3] as f32 * inv + 0.5).min(255.0) as u8;
-                            if nr != p[0] || ng != p[1] || nb != p[2] || na != p[3] {
-                                p[0] = nr;
-                                p[1] = ng;
-                                p[2] = nb;
-                                p[3] = na;
+                            let did = if alpha_locked {
+                                paint_alpha_locked(p, fr, fg, fb, fa, cov)
+                            } else {
+                                paint_normal(p, fr, fg, fb, fa, cov)
+                            };
+                            if did {
                                 changed = true;
                             }
                         }

@@ -1,4 +1,4 @@
-use crate::layer::Layer;
+use crate::layer::{BlendMode, Layer};
 use crate::tile::{tile_uniform_color, TileCoord, TileData, TILE_BYTE_SIZE};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -91,8 +91,10 @@ pub struct FloodUndoStep {
     pub modified_tiles: Vec<(TileCoord, TileSnapshot)>,
 }
 
-/// Every operation that participates in undo/redo. v0.1 keeps a single shared
-/// 20-step stack for strokes, layer add/delete, opacity and visibility.
+/// Every operation that participates in undo/redo. v0.4 unifies pixel
+/// changes (strokes + flood fill) and layer-tree structural operations
+/// (reorder, duplicate, merge, clear, blend mode, alpha lock) on one shared
+/// 20-step stack.
 #[derive(Debug)]
 pub enum HistoryOp {
     Tiles(UndoStep),
@@ -101,7 +103,21 @@ pub enum HistoryOp {
     LayerDeleted { layer: Layer, index: usize },
     LayerOpacity { layer_id: u32, before: f32, after: f32 },
     LayerVisibility { layer_id: u32, before: bool, after: bool },
+    LayerBlendMode { layer_id: u32, before: BlendMode, after: BlendMode },
+    LayerAlphaLock { layer_id: u32, before: bool, after: bool },
+    /// Structural transaction: full layer-tree snapshots before/after the
+    /// operation. Each snapshot only clones metadata + Arc tile pointers, so
+    /// undo/redo of reorder/duplicate/merge/clear stays cheap.
+    TreeSnapshot {
+        before_layers: Vec<Layer>,
+        before_active_layer_id: u32,
+        after_layers: Vec<Layer>,
+        after_active_layer_id: u32,
+    },
 }
+
+/// Alias matching the v0.4 design document terminology.
+pub type HistoryEntry = HistoryOp;
 
 pub struct History {
     pub undo: VecDeque<HistoryOp>,

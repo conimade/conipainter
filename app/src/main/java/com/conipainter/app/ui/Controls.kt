@@ -1,6 +1,7 @@
 package com.conipainter.app.ui
 
 import android.os.SystemClock
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -40,6 +42,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -53,6 +56,32 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import android.graphics.Bitmap
+import android.widget.Toast
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.zIndex
+import androidx.compose.ui.geometry.Rect
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
@@ -359,7 +388,197 @@ fun ColorBall(
 /**
  * Layer list shared by the compact bottom drawer and the expanded right-side
  * panel. Order is top layer first; the locked background paper layer is last.
+ * v0.4: content-adaptive thumbnails, blend-mode picker with live preview,
+ * quick action capsule, drag-handle reorder and two-finger Alpha lock swipe.
  */
+private val BlendModeNames = arrayOf(
+    "正常", "正片叠底", "滤色", "叠加", "柔光", "强光",
+    "变暗", "变亮", "颜色减淡", "颜色加深", "差值", "色相", "饱和度"
+)
+
+private fun blendModeLabel(mode: Int): String =
+    BlendModeNames.getOrElse(mode) { BlendModeNames[0] }
+
+@Composable
+private fun LayerThumbnail(layer: LayerUi, controller: EngineController, sizeDp: Int) {
+    val requestPx = (sizeDp * 2).coerceIn(32, 96)
+    var bitmap by remember(layer.id) { mutableStateOf<ImageBitmap?>(null) }
+    LaunchedEffect(layer.id, layer.contentRevision, layer.solidColor, layer.isBackground) {
+        val pixels = withContext(Dispatchers.Default) {
+            if (layer.isBackground) {
+                IntArray(requestPx * requestPx) { layer.solidColor }
+            } else {
+                controller.renderLayerThumbnail(layer.id, requestPx)
+            }
+        }
+        bitmap = if (pixels != null && pixels.size == requestPx * requestPx) {
+            val bmp = withContext(Dispatchers.Default) {
+                Bitmap.createBitmap(pixels, requestPx, requestPx, Bitmap.Config.ARGB_8888)
+            }
+            bmp.asImageBitmap()
+        } else {
+            null
+        }
+    }
+    val shape = RoundedCornerShape(7.dp)
+    Box(
+        Modifier
+            .size(sizeDp.dp)
+            .clip(shape)
+            .border(1.dp, Color(0x40FFFFFF), shape)
+            .background(Color(0xFF202430)),
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(Modifier.fillMaxSize()) {
+            val cell = 5.dp.toPx().coerceAtLeast(2f)
+            val dark = if (layer.alphaLocked) Color(0xFF27364A) else Color(0xFF2B2F38)
+            val light = if (layer.alphaLocked) Color(0xFF3D5578) else Color(0xFF3A404D)
+            var row = 0
+            var y = 0f
+            while (y < size.height) {
+                var col = 0
+                var x = 0f
+                while (x < size.width) {
+                    drawRect(if ((row + col) % 2 == 0) dark else light, Offset(x, y), Size(cell, cell))
+                    x += cell
+                    col++
+                }
+                y += cell
+                row++
+            }
+            bitmap?.let { bmp ->
+                drawImage(
+                    image = bmp,
+                    srcSize = IntSize(bmp.width, bmp.height),
+                    dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()),
+                    filterQuality = FilterQuality.Medium
+                )
+            }
+        }
+        if (layer.isBackground) {
+            Icon(
+                Icons.Rounded.Lock,
+                contentDescription = "背景纸层已锁定",
+                tint = Color(0xFF1F2937),
+                modifier = Modifier
+                    .size(15.dp)
+                    .background(Color(0xCCFFFFFF), CircleShape)
+                    .padding(2.dp)
+            )
+        }
+        if (layer.alphaLocked && !layer.isBackground) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(1.dp)
+                    .size(13.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF3B82F6)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Rounded.Lock,
+                    contentDescription = "Alpha 已锁定",
+                    tint = Color.White,
+                    modifier = Modifier.size(8.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BlendModeDropdown(layer: LayerUi, controller: EngineController) {
+    var open by remember(layer.id) { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+    Box {
+        Row(
+            Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color(0x1FFFFFFF))
+                .border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(8.dp))
+                .clickable(enabled = !layer.isBackground) {
+                    open = true
+                }
+                .padding(start = 6.dp, end = 2.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                blendModeLabel(layer.blendMode),
+                color = CpColors.TextPrimary,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+            Icon(
+                Icons.Rounded.ExpandMore,
+                contentDescription = "选择混合模式",
+                tint = CpColors.TextSecondary,
+                modifier = Modifier.size(14.dp)
+            )
+        }
+        DropdownMenu(
+            expanded = open,
+            onDismissRequest = {
+                open = false
+                controller.cancelLayerBlendPreview(layer.id)
+            },
+            containerColor = CpColors.PanelElevated
+        ) {
+            Box(Modifier.width(150.dp).height(292.dp)) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(vertical = 4.dp)
+                ) {
+                    items(BlendModeNames.size) { idx ->
+                        val highlighted = listState.firstVisibleItemIndex == idx
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(38.dp)
+                                .background(if (highlighted) CpColors.AccentDim else Color.Transparent)
+                                .clickable {
+                                    controller.setLayerBlendMode(layer.id, idx)
+                                    open = false
+                                }
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                blendModeLabel(idx),
+                                color = if (highlighted) Color(0xFFCCFBF1) else CpColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = if (highlighted) FontWeight.SemiBold else FontWeight.Normal,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (idx == layer.blendMode) {
+                                Icon(
+                                    Icons.Rounded.Check,
+                                    contentDescription = "当前混合模式",
+                                    tint = CpColors.Accent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    LaunchedEffect(open) {
+        if (open) {
+            val initial = layer.blendMode.coerceIn(0, BlendModeNames.size - 1)
+            listState.scrollToItem(initial)
+            snapshotFlow { listState.firstVisibleItemIndex }.collectLatest { idx ->
+                if (idx in BlendModeNames.indices) {
+                    controller.previewLayerBlendMode(layer.id, idx)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 fun LayerPanel(
     controller: EngineController,
@@ -368,120 +587,376 @@ fun LayerPanel(
     modifier: Modifier = Modifier
 ) {
     val state = controller.state
-    Column(modifier) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text("图层", color = CpColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.width(8.dp))
-            Text(
-                "${state.drawLayerCount}/${state.maxDrawLayers}",
-                color = CpColors.TextMuted,
-                fontSize = 11.sp
-            )
-            Spacer(Modifier.weight(1f))
-            val full = state.drawLayerCount >= state.maxDrawLayers
+    val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
+    val drawLayers = state.layers.filter { !it.isBackground }
+    val selected = state.layers.firstOrNull { it.selected }
+        ?: state.layers.firstOrNull { !it.isBackground }
+    val full = state.drawLayerCount >= state.maxDrawLayers
+    val canMergeVisible = state.layers.count { !it.isBackground && it.isVisible } >= 2
+    val scrollState = rememberScrollState()
+
+    var panelTopInRoot by remember { mutableFloatStateOf(0f) }
+    val rowBounds = remember { mutableStateMapOf<Int, Rect>() }
+    var dragLayerId by remember { mutableStateOf<Int?>(null) }
+    var dragStartRootY by remember { mutableFloatStateOf(0f) }
+    var dragStartTopInRoot by remember { mutableFloatStateOf(0f) }
+    var dragDeltaY by remember { mutableFloatStateOf(0f) }
+    var dragTargetIndex by remember { mutableIntStateOf(-1) }
+
+    fun toggleAlphaLock(layer: LayerUi) {
+        val next = !layer.alphaLocked
+        val ok = controller.setLayerAlphaLocked(layer.id, next)
+        if (ok) {
+            try {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+            } catch (_: Throwable) {
+            }
+            Toast.makeText(
+                context,
+                if (next) "已开启 Alpha 锁定" else "已关闭 Alpha 锁定",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    fun computeTarget(pointerYInRoot: Float): Int {
+        val id = dragLayerId ?: return -1
+        val remaining = drawLayers.filter { it.id != id }
+        var slot = 0
+        for (layer in remaining) {
+            val rect = rowBounds[layer.id] ?: continue
+            if (pointerYInRoot > rect.top + rect.height * 0.5f) slot++
+        }
+        return slot.coerceIn(0, remaining.size)
+    }
+
+    fun finishDrag() {
+        val id = dragLayerId ?: return
+        val oldDisplay = drawLayers.indexOfFirst { it.id == id }
+        val targetDisplay = dragTargetIndex
+        dragLayerId = null
+        dragDeltaY = 0f
+        dragTargetIndex = -1
+        if (oldDisplay >= 0 && targetDisplay >= 0 && targetDisplay != oldDisplay) {
+            val total = state.layers.size
+            val fromDoc = total - 1 - oldDisplay
+            val toDoc = total - 1 - targetDisplay
+            controller.moveLayer(fromDoc, toDoc)
+        }
+    }
+
+    fun insertionLineRootY(): Float {
+        val id = dragLayerId ?: return panelTopInRoot
+        val remaining = drawLayers.filter { it.id != id }
+        if (remaining.isEmpty()) return rowBounds[id]?.top ?: panelTopInRoot
+        if (dragTargetIndex <= 0) {
+            return rowBounds[remaining.first().id]?.top ?: panelTopInRoot
+        }
+        if (dragTargetIndex >= remaining.size) {
+            return rowBounds[remaining.last().id]?.bottom ?: panelTopInRoot
+        }
+        return rowBounds[remaining[dragTargetIndex].id]?.top ?: panelTopInRoot
+    }
+
+    val dragLayer = dragLayerId?.let { id -> state.layers.firstOrNull { it.id == id } }
+
+    Box(
+        modifier
+            .fillMaxSize()
+            .onGloballyPositioned { panelTopInRoot = it.positionInRoot().y }
+    ) {
+        Column(Modifier.fillMaxSize()) {
             Row(
                 Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (full) Color(0x1AFFFFFF) else CpColors.AccentDim)
-                    .clickable { controller.addLayer() }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 5.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    Icons.Rounded.Add,
-                    contentDescription = "新建图层",
-                    tint = if (full) CpColors.TextMuted else CpColors.Accent,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(2.dp))
+                Text("图层", color = CpColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.width(5.dp))
                 Text(
-                    "新建",
-                    color = if (full) CpColors.TextMuted else Color(0xFFCCFBF1),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
+                    "(${state.drawLayerCount}/${state.maxDrawLayers})",
+                    color = CpColors.TextMuted,
+                    fontSize = 11.sp
                 )
-            }
-            if (onClose != null) {
-                IconButton(onClick = onClose, modifier = Modifier.size(36.dp)) {
-                    Icon(
-                        if (compact) Icons.Rounded.Close else Icons.Rounded.ExpandMore,
-                        contentDescription = if (compact) "收起图层面板" else "折叠图层面板",
-                        tint = CpColors.TextSecondary,
-                        modifier = Modifier.size(20.dp)
+                Spacer(Modifier.weight(1f))
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (canMergeVisible) Color(0x263B82F6) else Color(0x12FFFFFF))
+                        .clickable { controller.mergeVisibleLayers() }
+                        .padding(horizontal = 7.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "合并可见",
+                        color = if (canMergeVisible) Color(0xFF93C5FD) else CpColors.TextMuted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
                     )
                 }
-            }
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            items(state.layers, key = { it.id }) { layer ->
-                key(layer.id) {
-                    LayerRow(layer = layer, controller = controller)
+                Spacer(Modifier.width(4.dp))
+                Box(
+                    Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(if (full) Color(0x12FFFFFF) else CpColors.AccentDim)
+                        .clickable { controller.addLayer() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Add,
+                        contentDescription = "新建图层",
+                        tint = if (full) CpColors.TextMuted else CpColors.Accent,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+                if (onClose != null) {
+                    IconButton(onClick = onClose, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            if (compact) Icons.Rounded.Close else Icons.Rounded.ExpandMore,
+                            contentDescription = if (compact) "收起图层面板" else "折叠图层面板",
+                            tint = CpColors.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
-        }
-        val selected = state.layers.firstOrNull { it.selected }
-        val canDelete = selected != null && !selected.isBackground && state.drawLayerCount > 1
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            val deleteEnabled = canDelete
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x1FFFFFFF)))
+
+            val sel = selected
+            val canDuplicate = sel != null && !sel.isBackground && !full
+            val selIndex = if (sel != null) state.layers.indexOfFirst { it.id == sel.id } else -1
+            val below = if (selIndex >= 0) state.layers.getOrNull(selIndex + 1) else null
+            val canMergeDown = sel != null && !sel.isBackground && below != null &&
+                !below.isBackground && below.isVisible
+            val canClear = sel != null && !sel.isBackground
+            val canDelete = sel != null && !sel.isBackground && state.drawLayerCount > 1
             Row(
                 Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (deleteEnabled) Color(0x26F87171) else Color(0x12FFFFFF))
-                    .clickable {
-                        val sel = controller.state.layers.firstOrNull { it.selected }
-                        if (sel != null) controller.deleteLayer(sel.id)
-                    }
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Icon(
-                    Icons.Rounded.Delete,
-                    contentDescription = "删除图层",
-                    tint = if (deleteEnabled) CpColors.Danger else CpColors.TextMuted,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    "删除图层",
-                    color = if (deleteEnabled) CpColors.Danger else CpColors.TextMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium
-                )
+                CapsuleAction("复制", canDuplicate) {
+                    if (sel != null) controller.duplicateLayer(sel.id)
+                }
+                CapsuleAction("向下合并", canMergeDown) {
+                    if (sel != null) controller.mergeLayerDown(sel.id)
+                }
+                CapsuleAction(
+                    if (sel?.alphaLocked == true) "已锁Alpha" else "Alpha锁",
+                    enabled = sel != null && !sel.isBackground,
+                    active = sel?.alphaLocked == true,
+                    activeColor = Color(0xFF3B82F6)
+                ) {
+                    if (sel != null && !sel.isBackground) toggleAlphaLock(sel)
+                }
+                CapsuleAction("清空", canClear) {
+                    if (sel != null) controller.clearLayer(sel.id)
+                }
+                CapsuleAction("删除", canDelete) {
+                    if (sel != null) controller.deleteLayer(sel.id)
+                }
             }
-            Spacer(Modifier.weight(1f))
-            if (selected != null && !selected.isBackground) {
-                Text("已选：${selected.name}", color = CpColors.TextMuted, fontSize = 11.sp)
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color(0x14FFFFFF)))
+
+            Column(
+                Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(scrollState)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                state.layers.forEach { layer ->
+                    key(layer.id) {
+                        LayerRow(
+                            layer = layer,
+                            controller = controller,
+                            ghosted = dragLayerId == layer.id,
+                            onBounds = { rowBounds[layer.id] = it },
+                            onDragStart = { startRootY ->
+                                dragLayerId = layer.id
+                                dragStartRootY = startRootY
+                                dragStartTopInRoot = rowBounds[layer.id]?.top ?: startRootY
+                                dragDeltaY = 0f
+                                dragTargetIndex = drawLayers.indexOfFirst { it.id == layer.id }.coerceAtLeast(0)
+                            },
+                            onDrag = { dy ->
+                                dragDeltaY += dy
+                                dragTargetIndex = computeTarget(dragStartRootY + dragDeltaY)
+                            },
+                            onDragEnd = { finishDrag() },
+                            onToggleAlphaLock = { toggleAlphaLock(layer) }
+                        )
+                        Spacer(Modifier.height(5.dp))
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+            }
+        }
+
+        if (dragLayer != null && dragTargetIndex >= 0) {
+            val lineLocalY = insertionLineRootY() - panelTopInRoot
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .zIndex(1f)
+                    .offset { IntOffset(0, lineLocalY.roundToInt()) }
+                    .padding(horizontal = 8.dp)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(CpColors.Accent)
+            )
+            val floatLocalY = dragStartTopInRoot - panelTopInRoot + dragDeltaY
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .zIndex(2f)
+                    .offset { IntOffset(0, floatLocalY.roundToInt()) }
+                    .padding(horizontal = 10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = CpColors.PanelElevated,
+                    border = BorderStroke(1.dp, CpColors.Accent.copy(alpha = 0.75f)),
+                    shadowElevation = 14.dp
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        LayerThumbnail(dragLayer, controller, 38)
+                        Spacer(Modifier.width(8.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                dragLayer.name,
+                                color = CpColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                "${blendModeLabel(dragLayer.blendMode)} · ${(dragLayer.opacity * 100f).roundToInt()}%",
+                                color = CpColors.TextSecondary,
+                                fontSize = 10.sp,
+                                maxLines = 1
+                            )
+                        }
+                        Icon(
+                            Icons.Rounded.Menu,
+                            contentDescription = "正在拖动",
+                            tint = CpColors.Accent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun LayerRow(layer: LayerUi, controller: EngineController) {
+private fun CapsuleAction(
+    label: String,
+    enabled: Boolean,
+    active: Boolean = false,
+    activeColor: Color = CpColors.Accent,
+    onClick: () -> Unit
+) {
+    val bg = when {
+        active -> activeColor.copy(alpha = 0.22f)
+        enabled -> Color(0x1FFFFFFF)
+        else -> Color(0x0DFFFFFF)
+    }
+    val fg = when {
+        active -> Color(0xFF93C5FD)
+        enabled -> CpColors.TextPrimary
+        else -> CpColors.TextMuted
+    }
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(bg)
+            .border(1.dp, if (active) activeColor.copy(alpha = 0.6f) else Color(0x1AFFFFFF), RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 7.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, color = fg, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
+private fun Modifier.twoFingerSwipeRight(
+    thresholdDp: Int = 40,
+    onSwipe: () -> Unit
+): Modifier = pointerInput(thresholdDp) {
+    val threshold = thresholdDp.dp.toPx()
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false)
+        var tracking = false
+        var startX = 0f
+        var startY = 0f
+        var triggered = false
+        while (true) {
+            val event = awaitPointerEvent()
+            val pressed = event.changes.filter { it.pressed }
+            if (pressed.isEmpty()) break
+            if (!triggered) {
+                if (pressed.size >= 2) {
+                    val avgX = pressed.map { it.position.x }.average().toFloat()
+                    val avgY = pressed.map { it.position.y }.average().toFloat()
+                    if (!tracking) {
+                        tracking = true
+                        startX = avgX
+                        startY = avgY
+                    }
+                    val dx = avgX - startX
+                    val dy = avgY - startY
+                    if (dx > threshold && abs(dy) < threshold * 1.6f) {
+                        triggered = true
+                        event.changes.forEach { if (it.pressed) it.consume() }
+                        onSwipe()
+                    }
+                } else {
+                    tracking = false
+                }
+            } else {
+                event.changes.forEach { if (it.pressed) it.consume() }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LayerRow(
+    layer: LayerUi,
+    controller: EngineController,
+    ghosted: Boolean,
+    onBounds: (Rect) -> Unit,
+    onDragStart: (Float) -> Unit,
+    onDrag: (Float) -> Unit,
+    onDragEnd: () -> Unit,
+    onToggleAlphaLock: () -> Unit
+) {
     val shape = RoundedCornerShape(12.dp)
-    var dragging by remember { mutableStateOf(false) }
+    var draggingOpacity by remember { mutableStateOf(false) }
     var dragValue by remember { mutableFloatStateOf(layer.opacity) }
-    val shownOpacity = if (dragging) dragValue else layer.opacity
-    val rowClickable = if (layer.isBackground) Modifier else Modifier.clickable { controller.selectLayer(layer.id) }
+    val shownOpacity = if (layer.selected && draggingOpacity) dragValue else layer.opacity
+    var handleTopInRoot by remember { mutableFloatStateOf(0f) }
+    val currentToggleAlpha by rememberUpdatedState(onToggleAlphaLock)
+    val currentDragStart by rememberUpdatedState(onDragStart)
+    val currentDrag by rememberUpdatedState(onDrag)
+    val currentDragEnd by rememberUpdatedState(onDragEnd)
 
     Column(
         Modifier
             .fillMaxWidth()
+            .onGloballyPositioned { onBounds(it.boundsInRoot()) }
             .clip(shape)
             .background(
                 when {
@@ -492,97 +967,182 @@ private fun LayerRow(layer: LayerUi, controller: EngineController) {
             )
             .border(
                 1.dp,
-                if (layer.selected && !layer.isBackground) CpColors.Accent.copy(alpha = 0.65f) else Color(0x14FFFFFF),
+                if (layer.selected && !layer.isBackground) CpColors.Accent.copy(alpha = 0.65f)
+                else Color(0x14FFFFFF),
                 shape
             )
-            .then(rowClickable)
-            .padding(start = 4.dp, end = 8.dp, top = 6.dp, bottom = 6.dp)
+            .graphicsLayer { alpha = if (ghosted) 0.22f else 1f }
+            .then(
+                if (!layer.isBackground) {
+                    Modifier.twoFingerSwipeRight { currentToggleAlpha() }
+                } else Modifier
+            )
+            .then(
+                if (!layer.isBackground) {
+                    Modifier.clickable { controller.selectLayer(layer.id) }
+                } else Modifier
+            )
+            .padding(start = 3.dp, end = 4.dp, top = 5.dp, bottom = 5.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(
                 onClick = { controller.setLayerVisibility(layer.id, !layer.isVisible) },
-                modifier = Modifier.size(34.dp)
+                modifier = Modifier.size(28.dp)
             ) {
                 Icon(
                     if (layer.isVisible) Icons.Rounded.Visibility else Icons.Rounded.VisibilityOff,
                     contentDescription = if (layer.isVisible) "隐藏图层" else "显示图层",
                     tint = if (layer.isVisible) CpColors.TextPrimary else CpColors.TextMuted,
-                    modifier = Modifier.size(19.dp)
+                    modifier = Modifier.size(17.dp)
                 )
             }
-            Column(Modifier.weight(1f).padding(start = 2.dp)) {
+            Spacer(Modifier.width(2.dp))
+            LayerThumbnail(layer, controller, 38)
+            Spacer(Modifier.width(6.dp))
+            Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         layer.name,
                         color = if (layer.isVisible) CpColors.TextPrimary else CpColors.TextSecondary,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         fontWeight = if (layer.selected && !layer.isBackground) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
-                    if (layer.isBackground) {
-                        Spacer(Modifier.width(4.dp))
+                    if (layer.selected && !layer.isBackground) {
+                        Spacer(Modifier.width(2.dp))
                         Icon(
-                            Icons.Rounded.Lock,
-                            contentDescription = "已锁定",
-                            tint = CpColors.Amber,
+                            Icons.Rounded.Check,
+                            contentDescription = "当前图层",
+                            tint = CpColors.Accent,
                             modifier = Modifier.size(13.dp)
                         )
                     }
                 }
                 if (layer.isBackground) {
-                    Text(
-                        "背景纸层 · 不可绘制",
-                        color = CpColors.TextMuted,
-                        fontSize = 10.sp
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("底色:", color = CpColors.TextMuted, fontSize = 9.5.sp)
+                        Spacer(Modifier.width(3.dp))
+                        PaperColorChip(
+                            current = layer.solidColor,
+                            onPick = { controller.setBackgroundColor(it) }
+                        )
+                    }
                 } else {
-                    Text(
-                        "不透明度 ${(shownOpacity * 100f).roundToInt()}% ${if (layer.tileCount == 0) "· 空" else ""}",
-                        color = CpColors.TextSecondary,
-                        fontSize = 10.sp
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            if (layer.isVisible) "不透明度 ${(shownOpacity * 100f).roundToInt()}%"
+                            else "已隐藏 · ${(shownOpacity * 100f).roundToInt()}%",
+                            color = CpColors.TextSecondary,
+                            fontSize = 9.5.sp,
+                            maxLines = 1
+                        )
+                        if (layer.alphaLocked) {
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "Alpha锁定",
+                                color = Color(0xFF93C5FD),
+                                fontSize = 8.5.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+            if (!layer.isBackground) {
+                Spacer(Modifier.width(4.dp))
+                BlendModeDropdown(layer, controller)
+                Spacer(Modifier.width(2.dp))
+                Box(
+                    Modifier
+                        .size(24.dp)
+                        .onGloballyPositioned { handleTopInRoot = it.positionInRoot().y }
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0x14FFFFFF))
+                        .pointerInput(layer.id) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { offset ->
+                                    currentDragStart(handleTopInRoot + offset.y)
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    currentDrag(dragAmount.y)
+                                },
+                                onDragEnd = { currentDragEnd() },
+                                onDragCancel = { currentDragEnd() }
+                            )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Menu,
+                        contentDescription = "长按拖动排序",
+                        tint = CpColors.TextSecondary,
+                        modifier = Modifier.size(17.dp)
                     )
                 }
             }
             if (layer.isBackground) {
-                PaperColorChip(current = layer.solidColor, onPick = { controller.setBackgroundColor(it) })
-            } else if (layer.selected) {
                 Box(
                     Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(CpColors.Accent)
-                )
+                        .size(24.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0x14FFFFFF)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Rounded.Lock,
+                        contentDescription = "背景纸层已锁定",
+                        tint = CpColors.Amber,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
             }
         }
-        if (!layer.isBackground) {
-            Slider(
-                value = shownOpacity.coerceIn(0f, 1f),
-                onValueChange = { v ->
-                    if (!dragging) {
-                        dragging = true
-                        dragValue = layer.opacity
-                        controller.beginLayerOpacity(layer.id)
-                    }
-                    dragValue = v
-                    controller.setLayerOpacityLive(layer.id, v)
-                },
-                onValueChangeFinished = {
-                    if (dragging) {
-                        dragging = false
-                        controller.endLayerOpacity()
-                    }
-                },
-                valueRange = 0f..1f,
-                modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 6.dp, bottom = 0.dp).height(26.dp),
-                colors = SliderDefaults.colors(
-                    thumbColor = CpColors.Accent,
-                    activeTrackColor = CpColors.Accent,
-                    inactiveTrackColor = Color(0x33FFFFFF),
-                    activeTickColor = Color.Transparent,
-                    inactiveTickColor = Color.Transparent
+        if (!layer.isBackground && layer.selected) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(start = 34.dp, end = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("不透明度", color = CpColors.TextSecondary, fontSize = 9.sp)
+                Slider(
+                    value = shownOpacity.coerceIn(0f, 1f),
+                    onValueChange = { v ->
+                        if (!draggingOpacity) {
+                            draggingOpacity = true
+                            dragValue = layer.opacity
+                            controller.beginLayerOpacity(layer.id)
+                        }
+                        dragValue = v
+                        controller.setLayerOpacityLive(layer.id, v)
+                    },
+                    onValueChangeFinished = {
+                        if (draggingOpacity) {
+                            draggingOpacity = false
+                            controller.endLayerOpacity()
+                        }
+                    },
+                    valueRange = 0f..1f,
+                    modifier = Modifier.weight(1f).height(24.dp).padding(horizontal = 4.dp),
+                    colors = SliderDefaults.colors(
+                        thumbColor = CpColors.Accent,
+                        activeTrackColor = CpColors.Accent,
+                        inactiveTrackColor = Color(0x33FFFFFF),
+                        activeTickColor = Color.Transparent,
+                        inactiveTickColor = Color.Transparent
+                    )
                 )
-            )
+                Text(
+                    "${(shownOpacity * 100f).roundToInt()}%",
+                    color = CpColors.TextPrimary,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.width(30.dp)
+                )
+            }
         }
     }
 }

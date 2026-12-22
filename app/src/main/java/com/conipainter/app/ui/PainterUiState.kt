@@ -176,7 +176,7 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
 
     fun isOverCanvas(xPx: Float, yPx: Float, widthPx: Float, heightPx: Float, density: Float): Boolean {
         val left = (if (compact) 42f else 64f) * density
-        val right = if (!compact && layerPanelOpen) 240f * density else 0f
+        val right = if (!compact && layerPanelOpen) 280f * density else 0f
         val top = (48f + 34f) * density
         val bottom = (if (compact) 56f + 34f else 16f) * density
         return xPx >= left && xPx <= widthPx - right && yPx >= top && yPx <= heightPx - bottom

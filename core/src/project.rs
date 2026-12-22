@@ -126,6 +126,8 @@ impl ProjectFileV1 {
                 name: lf.name,
                 is_visible: lf.is_visible,
                 is_locked: lf.is_locked,
+                alpha_locked: false,
+                blend_mode: crate::layer::BlendMode::Normal,
                 opacity: lf.opacity.clamp(0.0, 1.0),
                 solid_color: lf.solid_color,
                 is_background: lf.is_background,

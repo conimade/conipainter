@@ -1,3 +1,4 @@
+use crate::blend::source_over_blend;
 use crate::brush::{Dab, StrokeInterpolator, StrokePoint, Tool};
 use crate::brush_preset::{BrushId, BrushPreset};
 use crate::flood_fill::{
@@ -6,13 +7,13 @@ use crate::flood_fill::{
 use crate::history::{
     FloodUndoStep, History, HistoryOp, TileSnapshot, UndoStep, MAX_UNDO_STEPS, TRIM_UNDO_STEPS,
 };
-use crate::layer::{argb_to_rgba, Layer};
+use crate::layer::{argb_to_rgba, BlendMode, Layer};
 use crate::tile::{TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub const CANVAS_DEFAULT: u32 = 2048;
-pub const MAX_DRAW_LAYERS: usize = 10;
+pub const MAX_DRAW_LAYERS: usize = 30;
 pub const BACKGROUND_LAYER_ID: u32 = 1;
 pub const FIRST_PAINT_LAYER_ID: u32 = 2;
 
@@ -200,6 +201,269 @@ impl Document {
         if self.active_layer_id == id {
             self.ensure_active_layer();
         }
+        true
+    }
+
+
+    fn push_tree_snapshot(&mut self, before_layers: Vec<Layer>, before_active_layer_id: u32) {
+        let after_layers = self.layers.clone();
+        let after_active_layer_id = self.active_layer_id;
+        self.history.push(HistoryOp::TreeSnapshot {
+            before_layers,
+            before_active_layer_id,
+            after_layers,
+            after_active_layer_id,
+        });
+    }
+
+    /// v0.4 FR-403 zero-copy duplicate inserted directly above the source.
+    pub fn duplicate_layer(&mut self, id: u32) -> Result<u32, String> {
+        let Some(index) = self.layer_index(id) else {
+            return Err("未找到图层".to_string());
+        };
+        if self.layers[index].is_background {
+            return Err("背景纸层不能复制".to_string());
+        }
+        if self.draw_layer_count() >= MAX_DRAW_LAYERS {
+            return Err(format!("已达当前版本 {} 层上限", MAX_DRAW_LAYERS));
+        }
+        let before_layers = self.layers.clone();
+        let before_active = self.active_layer_id;
+        let new_id = self.next_layer_id;
+        self.next_layer_id += 1;
+        let number = self.next_layer_number;
+        self.next_layer_number += 1;
+        let source = &self.layers[index];
+        let mut name = format!("{} 副本", source.name);
+        if name.chars().count() > 32 {
+            name = name.chars().take(32).collect();
+        }
+        let duplicate = source.duplicate(new_id, name);
+        let _ = number;
+        self.layers.insert(index + 1, duplicate);
+        self.active_layer_id = new_id;
+        self.push_tree_snapshot(before_layers, before_active);
+        Ok(new_id)
+    }
+
+    /// v0.4 FR-403 reorder layers in bottom -> top document order. The paper
+    /// background always stays at index 0 and can never be moved or covered.
+    pub fn move_layer(&mut self, from_index: usize, to_index: usize) -> bool {
+        let len = self.layers.len();
+        if from_index >= len || to_index >= len || from_index < 1 || to_index < 1 {
+            return false;
+        }
+        if self.layers[from_index].is_background || self.layers[to_index].is_background {
+            return false;
+        }
+        if from_index == to_index {
+            return true;
+        }
+        let before_layers = self.layers.clone();
+        let before_active = self.active_layer_id;
+        let layer = self.layers.remove(from_index);
+        self.layers.insert(to_index, layer);
+        self.push_tree_snapshot(before_layers, before_active);
+        true
+    }
+
+    pub fn can_merge_layer_down(&self, id: u32) -> bool {
+        let Some(index) = self.layer_index(id) else {
+            return false;
+        };
+        if index == 0 || self.layers[index].is_background {
+            return false;
+        }
+        let below = &self.layers[index - 1];
+        !below.is_background && below.is_visible
+    }
+
+    /// v0.4 FR-403 merge down: bake the visual result of this layer over the
+    /// layer below (premultiplied source-over with blend modes + opacity),
+    /// reset the merged layer to Normal / 100% opacity, and keep one undo step.
+    pub fn merge_layer_down(&mut self, id: u32) -> Result<(), String> {
+        let Some(index) = self.layer_index(id) else {
+            return Err("未找到图层".to_string());
+        };
+        if self.layers[index].is_background {
+            return Err("背景纸层不能合并".to_string());
+        }
+        if !self.can_merge_layer_down(id) {
+            return Err("下方图层为背景纸层或已隐藏，无法向下合并".to_string());
+        }
+        let before_layers = self.layers.clone();
+        let before_active = self.active_layer_id;
+        let below_id = self.layers[index - 1].id;
+        let upper_id = self.layers[index].id;
+        let merged = {
+            let below = &self.layers[index - 1];
+            let upper = &self.layers[index];
+            let mut coords: Vec<TileCoord> = below
+                .tiles
+                .keys()
+                .chain(upper.tiles.keys())
+                .copied()
+                .collect();
+            coords.sort();
+            coords.dedup();
+            // Bake the exact visual appearance of the whole stack up to this
+            // layer over the backdrop below, so the Normal result shows zero
+            // colour jump (FR-403 boundary protection).
+            let stack: Vec<&Layer> = self.layers[..=index].iter().collect();
+            let content_ids: HashSet<u32> = [below_id, upper_id].into_iter().collect();
+            let tiles = composite_region_tiles(&stack, &content_ids, &coords);
+            let mut merged = below.clone();
+            merged.tiles = tiles;
+            merged.opacity = 1.0;
+            merged.blend_mode = BlendMode::Normal;
+            merged.is_locked = false;
+            merged.is_visible = true;
+            merged.alpha_locked = false;
+            merged.is_background = false;
+            merged
+        };
+        self.layers[index - 1] = merged;
+        self.layers.remove(index);
+        if self.active_layer_id == id || self.active_layer_id == below_id {
+            self.active_layer_id = below_id;
+        }
+        self.push_tree_snapshot(before_layers, before_active);
+        Ok(())
+    }
+
+    pub fn can_merge_visible_layers(&self) -> bool {
+        self.layers
+            .iter()
+            .filter(|l| !l.is_background && l.is_visible)
+            .count()
+            >= 2
+    }
+
+    /// v0.4 FR-403 merge all visible draw layers (never the background paper
+    /// layer) into one Normal layer at the topmost visible draw position.
+    pub fn merge_visible_layers(&mut self) -> Result<(), String> {
+        let visible_idx: Vec<usize> = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.is_background && l.is_visible)
+            .map(|(i, _)| i)
+            .collect();
+        if visible_idx.len() < 2 {
+            return Err("没有可合并的可见图层".to_string());
+        }
+        let before_layers = self.layers.clone();
+        let before_active = self.active_layer_id;
+        let top_index = *visible_idx.last().unwrap();
+        let merged = {
+            let visible_refs: Vec<&Layer> =
+                visible_idx.iter().map(|&i| &self.layers[i]).collect();
+            let content_ids: HashSet<u32> = visible_refs.iter().map(|l| l.id).collect();
+            let mut coord_set: HashSet<TileCoord> = HashSet::new();
+            for layer in &visible_refs {
+                coord_set.extend(layer.tiles.keys().copied());
+            }
+            let mut coords: Vec<TileCoord> = coord_set.into_iter().collect();
+            coords.sort();
+            let stack: Vec<&Layer> = self.layers.iter().collect();
+            let tiles = composite_region_tiles(&stack, &content_ids, &coords);
+            let mut merged = self.layers[top_index].clone();
+            merged.tiles = tiles;
+            merged.opacity = 1.0;
+            merged.blend_mode = BlendMode::Normal;
+            merged.is_locked = false;
+            merged.is_visible = true;
+            merged.alpha_locked = false;
+            merged.is_background = false;
+            merged
+        };
+        let merged_id = merged.id;
+        let old_layers = std::mem::take(&mut self.layers);
+        let mut new_layers = Vec::with_capacity(old_layers.len() - visible_idx.len() + 1);
+        let mut merged_opt = Some(merged);
+        for (i, layer) in old_layers.into_iter().enumerate() {
+            if i == top_index {
+                if let Some(m) = merged_opt.take() {
+                    new_layers.push(m);
+                }
+            } else if visible_idx.contains(&i) {
+                // Dropped: baked into the merged layer.
+            } else {
+                new_layers.push(layer);
+            }
+        }
+        self.layers = new_layers;
+        self.active_layer_id = merged_id;
+        self.push_tree_snapshot(before_layers, before_active);
+        Ok(())
+    }
+
+    pub fn clear_layer(&mut self, id: u32) -> bool {
+        let Some(index) = self.layer_index(id) else {
+            return false;
+        };
+        if self.layers[index].is_background {
+            return false;
+        }
+        if self.layers[index].tiles.is_empty() {
+            return true;
+        }
+        let before_layers = self.layers.clone();
+        let before_active = self.active_layer_id;
+        self.layers[index].tiles.clear();
+        self.push_tree_snapshot(before_layers, before_active);
+        true
+    }
+
+    /// Live dropdown-scroll preview without touching the undo stack.
+    pub fn set_layer_blend_mode_preview(&mut self, id: u32, mode: BlendMode) -> bool {
+        let Some(index) = self.layer_index(id) else {
+            return false;
+        };
+        if self.layers[index].is_background {
+            return false;
+        }
+        self.layers[index].blend_mode = mode;
+        true
+    }
+
+    pub fn set_layer_blend_mode(&mut self, id: u32, mode: BlendMode) -> bool {
+        let Some(index) = self.layer_index(id) else {
+            return false;
+        };
+        if self.layers[index].is_background {
+            return false;
+        }
+        let before = self.layers[index].blend_mode;
+        if before == mode {
+            return true;
+        }
+        self.layers[index].blend_mode = mode;
+        self.history.push(HistoryOp::LayerBlendMode {
+            layer_id: id,
+            before,
+            after: mode,
+        });
+        true
+    }
+
+    pub fn set_layer_alpha_locked(&mut self, id: u32, locked: bool) -> bool {
+        let Some(index) = self.layer_index(id) else {
+            return false;
+        };
+        if self.layers[index].is_background {
+            return false;
+        }
+        let before = self.layers[index].alpha_locked;
+        if before == locked {
+            return true;
+        }
+        self.layers[index].alpha_locked = locked;
+        self.history.push(HistoryOp::LayerAlphaLock {
+            layer_id: id,
+            before,
+            after: locked,
+        });
         true
     }
 
@@ -513,6 +777,49 @@ impl Document {
                     after,
                 }
             }
+            HistoryOp::LayerBlendMode {
+                layer_id,
+                before,
+                after,
+            } => {
+                if let Some(pos) = self.layer_index(layer_id) {
+                    self.layers[pos].blend_mode = before;
+                }
+                HistoryOp::LayerBlendMode {
+                    layer_id,
+                    before,
+                    after,
+                }
+            }
+            HistoryOp::LayerAlphaLock {
+                layer_id,
+                before,
+                after,
+            } => {
+                if let Some(pos) = self.layer_index(layer_id) {
+                    self.layers[pos].alpha_locked = before;
+                }
+                HistoryOp::LayerAlphaLock {
+                    layer_id,
+                    before,
+                    after,
+                }
+            }
+            HistoryOp::TreeSnapshot {
+                before_layers,
+                before_active_layer_id,
+                after_layers,
+                after_active_layer_id,
+            } => {
+                self.layers = before_layers.clone();
+                self.active_layer_id = before_active_layer_id;
+                HistoryOp::TreeSnapshot {
+                    before_layers,
+                    before_active_layer_id,
+                    after_layers,
+                    after_active_layer_id,
+                }
+            }
         };
         self.history.push_redo(redo_op);
         self.ensure_active_layer();
@@ -571,6 +878,49 @@ impl Document {
                     after,
                 }
             }
+            HistoryOp::LayerBlendMode {
+                layer_id,
+                before,
+                after,
+            } => {
+                if let Some(pos) = self.layer_index(layer_id) {
+                    self.layers[pos].blend_mode = after;
+                }
+                HistoryOp::LayerBlendMode {
+                    layer_id,
+                    before,
+                    after,
+                }
+            }
+            HistoryOp::LayerAlphaLock {
+                layer_id,
+                before,
+                after,
+            } => {
+                if let Some(pos) = self.layer_index(layer_id) {
+                    self.layers[pos].alpha_locked = after;
+                }
+                HistoryOp::LayerAlphaLock {
+                    layer_id,
+                    before,
+                    after,
+                }
+            }
+            HistoryOp::TreeSnapshot {
+                before_layers,
+                before_active_layer_id,
+                after_layers,
+                after_active_layer_id,
+            } => {
+                self.layers = after_layers.clone();
+                self.active_layer_id = after_active_layer_id;
+                HistoryOp::TreeSnapshot {
+                    before_layers,
+                    before_active_layer_id,
+                    after_layers,
+                    after_active_layer_id,
+                }
+            }
         };
         self.history.push_undo_keep_redo(undo_op);
         true
@@ -590,23 +940,26 @@ impl Document {
         }
         let mut out = [0f32; 4];
         for layer in &self.layers {
-            if !layer.is_visible || layer.opacity <= 0.0 {
+            if !layer.is_visible {
                 continue;
             }
             let lo = layer.opacity.clamp(0.0, 1.0);
+            if lo <= 0.0 {
+                continue;
+            }
             if layer.is_background {
                 let [r, g, b, a] = argb_to_rgba(layer.solid_color);
                 let sa = (a as f32 / 255.0) * lo;
                 if sa <= 0.0 {
                     continue;
                 }
-                blend_premul_f32(
-                    &mut out,
-                    r as f32 * sa,
-                    g as f32 * sa,
-                    b as f32 * sa,
+                let src = [
+                    r as f32 / 255.0 * sa,
+                    g as f32 / 255.0 * sa,
+                    b as f32 / 255.0 * sa,
                     sa,
-                );
+                ];
+                source_over_blend(&mut out, layer.blend_mode, src);
                 continue;
             }
             let coord = TileCoord::from_canvas_px(x, y);
@@ -616,28 +969,29 @@ impl Document {
             let lx = (x - coord.x * TILE_SIZE_I32) as usize;
             let ly = (y - coord.y * TILE_SIZE_I32) as usize;
             let off = TileData::pixel_offset(lx, ly);
-            let a = arc.pixels[off + 3] as f32 / 255.0;
-            if a <= 0.0 {
+            let a8 = arc.pixels[off + 3];
+            if a8 == 0 {
                 continue;
             }
-            blend_premul_f32(
-                &mut out,
-                arc.pixels[off] as f32 * lo,
-                arc.pixels[off + 1] as f32 * lo,
-                arc.pixels[off + 2] as f32 * lo,
-                a * lo,
-            );
+            let sa = a8 as f32 / 255.0 * lo;
+            let src = [
+                arc.pixels[off] as f32 / 255.0 * lo,
+                arc.pixels[off + 1] as f32 / 255.0 * lo,
+                arc.pixels[off + 2] as f32 / 255.0 * lo,
+                sa,
+            ];
+            source_over_blend(&mut out, layer.blend_mode, src);
         }
-        let a = out[3];
-        let (r, g, b) = if a <= 0.0 {
+        let a = out[3].clamp(0.0, 1.0);
+        let (r, g, b) = if a <= 1e-6 {
             (0.0, 0.0, 0.0)
         } else {
             (out[0] / a, out[1] / a, out[2] / a)
         };
         Some([
-            r.clamp(0.0, 255.0) as u8,
-            g.clamp(0.0, 255.0) as u8,
-            b.clamp(0.0, 255.0) as u8,
+            (r * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+            (g * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+            (b * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
             (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
         ])
     }
@@ -748,14 +1102,125 @@ impl Document {
     }
 }
 
+/// v0.4 FR-404: content-adaptive layer thumbnail. Crops to the tight
+/// non-transparent bounding box of the layer's own pixels, scales/centers it
+/// into a size_px square and returns straight ARGB8888 values (0 outside the
+/// content so the UI checkerboard shows through).
+pub fn render_layer_thumbnail_argb(layer: &Layer, size_px: u32) -> Vec<u32> {
+    let size = size_px.clamp(8, 256) as usize;
+    let mut out = vec![0u32; size * size];
+    if layer.is_background {
+        let c = layer.solid_color;
+        out.fill(c);
+        return out;
+    }
+    if layer.tiles.is_empty() {
+        return out;
+    }
+    // 1) Tight bounding box of non-transparent pixels (canvas coordinates).
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for (coord, arc) in &layer.tiles {
+        let ox = coord.x * TILE_SIZE_I32;
+        let oy = coord.y * TILE_SIZE_I32;
+        let tile = &arc.pixels;
+        for ly in 0..TILE_SIZE {
+            let row = ly * TILE_SIZE;
+            for lx in 0..TILE_SIZE {
+                if tile[(row + lx) * 4 + 3] == 0 {
+                    continue;
+                }
+                let px = ox + lx as i32;
+                let py = oy + ly as i32;
+                if px < min_x {
+                    min_x = px;
+                }
+                if px > max_x {
+                    max_x = px;
+                }
+                if py < min_y {
+                    min_y = py;
+                }
+                if py > max_y {
+                    max_y = py;
+                }
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return out;
+    }
+    let bw = (max_x - min_x + 1) as f32;
+    let bh = (max_y - min_y + 1) as f32;
+    let s = size as f32;
+    let scale = (s / bw).min(s / bh);
+    let dw = ((bw * scale).round() as i32).clamp(1, size as i32);
+    let dh = ((bh * scale).round() as i32).clamp(1, size as i32);
+    let ox = (size as i32 - dw) / 2;
+    let oy = (size as i32 - dh) / 2;
+
+    // Supersample each output cell (4x4 stratified) and average in
+    // premultiplied space so thin strokes survive heavy downscaling.
+    const SUBS: usize = 4;
+    let total = (SUBS * SUBS) as u64;
+    for ty in 0..dh {
+        for tx in 0..dw {
+            let mut acc_a = 0u64;
+            let mut acc_p = [0u64; 3];
+            for j in 0..SUBS {
+                let fy = (ty as f32 + (j as f32 + 0.5) / SUBS as f32) * bh / dh as f32;
+                let sy = min_y + (fy.floor() as i32).clamp(0, max_y - min_y);
+                for i in 0..SUBS {
+                    let fx = (tx as f32 + (i as f32 + 0.5) / SUBS as f32) * bw / dw as f32;
+                    let sx = min_x + (fx.floor() as i32).clamp(0, max_x - min_x);
+                    let coord =
+                        TileCoord::new(sx.div_euclid(TILE_SIZE_I32), sy.div_euclid(TILE_SIZE_I32));
+                    let Some(arc) = layer.tiles.get(&coord) else {
+                        continue;
+                    };
+                    let lx = (sx - coord.x * TILE_SIZE_I32) as usize;
+                    let ly = (sy - coord.y * TILE_SIZE_I32) as usize;
+                    let off = (ly * TILE_SIZE + lx) * 4;
+                    let a = arc.pixels[off + 3] as u64;
+                    if a == 0 {
+                        continue;
+                    }
+                    acc_a += a;
+                    acc_p[0] += arc.pixels[off] as u64;
+                    acc_p[1] += arc.pixels[off + 1] as u64;
+                    acc_p[2] += arc.pixels[off + 2] as u64;
+                }
+            }
+            if acc_a == 0 {
+                continue;
+            }
+            let a = ((acc_a + total / 2) / total).min(255);
+            if a == 0 {
+                continue;
+            }
+            // Tiles are premultiplied: straight channel = premul / avg alpha.
+            let ch = |v: u64| -> u32 { ((v * 255 + acc_a / 2) / acc_a).min(255) as u32 };
+            let r = ch(acc_p[0]);
+            let g = ch(acc_p[1]);
+            let b = ch(acc_p[2]);
+            out[(oy + ty) as usize * size + (ox + tx) as usize] =
+                ((a as u32) << 24) | (r << 16) | (g << 8) | b;
+        }
+    }
+    out
+}
+
 /// Composites the given layer stack (bottom -> top) into a straight-alpha
 /// RGBA8888 buffer. Shared by PNG export, the gallery thumbnail generator and
-/// the CPU eyedropper fallback.
+/// the CPU eyedropper fallback. v0.4 honors every layer's blend mode and
+/// opacity in premultiplied float space for +/-1 parity with the GPU shader.
 pub fn composite_layers_rgba(layers: &[Layer], width: u32, height: u32) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
-    // Premultiplied RGBA bytes.
-    let mut out = vec![0u8; w * h * 4];
+    // Premultiplied RGBA float (0.0..1.0).
+    let mut out = vec![0f32; w * h * 4];
 
     for layer in layers {
         if !layer.is_visible {
@@ -765,17 +1230,22 @@ pub fn composite_layers_rgba(layers: &[Layer], width: u32, height: u32) -> Vec<u
         if layer_opacity <= 0.0 {
             continue;
         }
+        let mode = layer.blend_mode;
         if layer.is_background {
             let [r, g, b, a] = argb_to_rgba(layer.solid_color);
             let sa = (a as f32 / 255.0) * layer_opacity;
             if sa <= 0.0 {
                 continue;
             }
-            let sr = r as f32 * sa;
-            let sg = g as f32 * sa;
-            let sb = b as f32 * sa;
+            let src = [
+                r as f32 / 255.0 * sa,
+                g as f32 / 255.0 * sa,
+                b as f32 / 255.0 * sa,
+                sa,
+            ];
             for px in out.chunks_exact_mut(4) {
-                blend_premul(px, sr, sg, sb, sa);
+                let dst: &mut [f32; 4] = px.try_into().unwrap();
+                source_over_blend(dst, mode, src);
             }
             continue;
         }
@@ -796,53 +1266,135 @@ pub fn composite_layers_rgba(layers: &[Layer], width: u32, height: u32) -> Vec<u
                         continue;
                     }
                     let toff = (ly * TILE_SIZE + lx) * 4;
-                    let a = tile[toff + 3] as f32 / 255.0;
-                    if a <= 0.0 {
+                    let a8 = tile[toff + 3];
+                    if a8 == 0 {
                         continue;
                     }
-                    let sr = tile[toff] as f32 * layer_opacity;
-                    let sg = tile[toff + 1] as f32 * layer_opacity;
-                    let sb = tile[toff + 2] as f32 * layer_opacity;
-                    let sa = a * layer_opacity;
+                    let sa = a8 as f32 / 255.0 * layer_opacity;
+                    let src = [
+                        tile[toff] as f32 / 255.0 * layer_opacity,
+                        tile[toff + 1] as f32 / 255.0 * layer_opacity,
+                        tile[toff + 2] as f32 / 255.0 * layer_opacity,
+                        sa,
+                    ];
                     let doff = row_dst + (px_x as usize) * 4;
-                    blend_premul(&mut out[doff..doff + 4], sr, sg, sb, sa);
+                    {
+                        let dst: &mut [f32; 4] =
+                            (&mut out[doff..doff + 4]).try_into().unwrap();
+                        source_over_blend(dst, mode, src);
+                    }
                 }
             }
         }
     }
 
-    // Premultiplied -> straight alpha for PNG storage.
-    for px in out.chunks_exact_mut(4) {
-        let a = px[3];
-        if a == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        } else if a < 255 {
-            let af = a as f32;
-            px[0] = ((px[0] as f32 * 255.0) / af + 0.5).min(255.0) as u8;
-            px[1] = ((px[1] as f32 * 255.0) / af + 0.5).min(255.0) as u8;
-            px[2] = ((px[2] as f32 * 255.0) / af + 0.5).min(255.0) as u8;
+    // Premultiplied float -> straight alpha RGBA8888.
+    let mut bytes = vec![0u8; w * h * 4];
+    for (i, px) in out.chunks_exact(4).enumerate() {
+        let a = px[3].clamp(0.0, 1.0);
+        let a8 = (a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        if a8 == 0 {
+            continue;
+        }
+        let o = i * 4;
+        let inv = 1.0 / a;
+        bytes[o] = ((px[0] * inv) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        bytes[o + 1] = ((px[1] * inv) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        bytes[o + 2] = ((px[2] * inv) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        bytes[o + 3] = a8;
+    }
+    bytes
+}
+
+/// Bakes one tile region of the full layer stack (bottom -> top) into
+/// premultiplied RGBA pixels for pixels where at least one content layer
+/// (a layer whose id is in content_ids) has non-zero alpha. The result is the
+/// exact visual composite over the backdrop so a Normal merged layer placed
+/// above that backdrop reproduces the same colours.
+fn composite_tile_layer(
+    layers: &[&Layer],
+    content_ids: &HashSet<u32>,
+    coord: TileCoord,
+) -> Option<Arc<TileData>> {
+    let mut pixels = vec![0u8; TILE_SIZE * TILE_SIZE * 4];
+    let mut any = false;
+    for i in 0..TILE_SIZE * TILE_SIZE {
+        let off = i * 4;
+        let mut acc = [0f32; 4];
+        let mut has_content = false;
+        for layer in layers {
+            if !layer.is_visible {
+                continue;
+            }
+            let lo = layer.opacity.clamp(0.0, 1.0);
+            if lo <= 0.0 {
+                continue;
+            }
+            if layer.is_background {
+                let [r, g, b, a] = argb_to_rgba(layer.solid_color);
+                let sa = a as f32 / 255.0 * lo;
+                if sa <= 0.0 {
+                    continue;
+                }
+                let src = [
+                    r as f32 / 255.0 * sa,
+                    g as f32 / 255.0 * sa,
+                    b as f32 / 255.0 * sa,
+                    sa,
+                ];
+                source_over_blend(&mut acc, layer.blend_mode, src);
+                continue;
+            }
+            let Some(arc) = layer.tiles.get(&coord) else {
+                continue;
+            };
+            let a8 = arc.pixels[off + 3];
+            if a8 == 0 {
+                continue;
+            }
+            if content_ids.contains(&layer.id) {
+                has_content = true;
+            }
+            let sa = a8 as f32 / 255.0 * lo;
+            let src = [
+                arc.pixels[off] as f32 / 255.0 * lo,
+                arc.pixels[off + 1] as f32 / 255.0 * lo,
+                arc.pixels[off + 2] as f32 / 255.0 * lo,
+                sa,
+            ];
+            source_over_blend(&mut acc, layer.blend_mode, src);
+        }
+        if !has_content {
+            continue;
+        }
+        let a8 = (acc[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        if a8 == 0 {
+            continue;
+        }
+        pixels[off] = (acc[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        pixels[off + 1] = (acc[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        pixels[off + 2] = (acc[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        pixels[off + 3] = a8;
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    TileData::from_pixels(pixels).map(Arc::new)
+}
+
+fn composite_region_tiles(
+    layers: &[&Layer],
+    content_ids: &HashSet<u32>,
+    coords: &[TileCoord],
+) -> HashMap<TileCoord, Arc<TileData>> {
+    let mut out = HashMap::new();
+    for &coord in coords {
+        if let Some(tile) = composite_tile_layer(layers, content_ids, coord) {
+            out.insert(coord, tile);
         }
     }
     out
-}
-
-#[inline]
-fn blend_premul_f32(dst: &mut [f32; 4], sr: f32, sg: f32, sb: f32, sa: f32) {
-    let inv = 1.0 - sa;
-    dst[0] = sr + dst[0] * inv;
-    dst[1] = sg + dst[1] * inv;
-    dst[2] = sb + dst[2] * inv;
-    dst[3] = sa + dst[3] * inv;
-}
-#[inline]
-fn blend_premul(dst: &mut [u8], sr: f32, sg: f32, sb: f32, sa: f32) {
-    let inv = 1.0 - sa;
-    dst[0] = (sr + dst[0] as f32 * inv + 0.5).min(255.0) as u8;
-    dst[1] = (sg + dst[1] as f32 * inv + 0.5).min(255.0) as u8;
-    dst[2] = (sb + dst[2] as f32 * inv + 0.5).min(255.0) as u8;
-    dst[3] = (sa * 255.0 + dst[3] as f32 * inv + 0.5).min(255.0) as u8;
 }
 
 #[inline]
@@ -870,6 +1422,11 @@ fn stamp_dab(
 
     let preset = stroke.preset;
     let is_eraser = stroke.tool == Tool::Eraser || preset.is_eraser;
+    let alpha_locked = layer.alpha_locked;
+    if alpha_locked && is_eraser {
+        // FR-402: alpha lock makes the eraser a no-op (never allocates tiles).
+        return Vec::new();
+    }
     let radius = dab.radius.max(0.05);
     let aspect = preset.aspect_ratio.clamp(0.05, 1.0);
     let angle = preset.angle_deg.to_radians();
@@ -991,6 +1548,15 @@ fn stamp_dab(
                     let lx = (px - ox) as usize;
                     let ly = (py - oy) as usize;
                     let off = TileData::pixel_offset(lx, ly);
+                    if alpha_locked {
+                        let base_alpha = match &base_tile {
+                            Some(arc) => arc.pixels[off + 3],
+                            None => 0,
+                        };
+                        if base_alpha == 0 {
+                            continue;
+                        }
+                    }
                     let mi = ly * TILE_SIZE + lx;
                     let m = &mut mask_tile[mi];
                     if accumulates {
@@ -1028,6 +1594,18 @@ fn stamp_dab(
                         p[1] = (base[1] as f32 * inv + 0.5) as u8;
                         p[2] = (base[2] as f32 * inv + 0.5) as u8;
                         p[3] = (base[3] as f32 * inv + 0.5) as u8;
+                    } else if alpha_locked {
+                        // Preserve the original alpha and scale the paint term
+                        // by it so AA edges keep their exact alpha curve.
+                        let ao = base[3] as f32;
+                        let t = ao / 255.0;
+                        p[0] = (cr * a * t + base[0] as f32 * inv + 0.5)
+                            .clamp(0.0, 255.0) as u8;
+                        p[1] = (cg * a * t + base[1] as f32 * inv + 0.5)
+                            .clamp(0.0, 255.0) as u8;
+                        p[2] = (cb * a * t + base[2] as f32 * inv + 0.5)
+                            .clamp(0.0, 255.0) as u8;
+                        p[3] = base[3];
                     } else {
                         p[0] = (cr * a + base[0] as f32 * inv + 0.5).min(255.0) as u8;
                         p[1] = (cg * a + base[1] as f32 * inv + 0.5).min(255.0) as u8;

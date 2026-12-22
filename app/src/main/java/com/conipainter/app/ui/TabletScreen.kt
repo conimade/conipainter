@@ -67,7 +67,7 @@ import kotlin.math.roundToInt
 /**
  * Expanded tablet / landscape layout (viewport width >= 600dp):
  * 48dp top status bar, 64dp persistent left tool + slider rail, main canvas
- * viewport and a 240dp collapsible right-side layer panel.
+ * viewport and a 280dp collapsible right-side layer workbench.
  */
 @Composable
 fun BoxWithConstraintsScope.TabletPainterScreen(
@@ -224,7 +224,7 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
         )
     }
 
-    // ------------------------------------------------ right collapsible layer panel (240dp)
+    // ------------------------------------------------ right collapsible layer panel (280dp)
     AnimatedVisibility(
         visible = ui.layerPanelOpen,
         modifier = Modifier
@@ -235,7 +235,7 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
         exit = shrinkHorizontally(shrinkTowards = Alignment.Start) + fadeOut()
     ) {
         Surface(
-            modifier = Modifier.width(240.dp).fillMaxHeight(),
+            modifier = Modifier.width(280.dp).fillMaxHeight(),
             color = CpColors.Panel,
             border = BorderStroke(1.dp, CpColors.Stroke),
             shadowElevation = 12.dp

@@ -1,6 +1,7 @@
 use crate::brush::{StrokePoint, Tool};
 use crate::brush_preset::{BrushId, BrushPresetRegistry, BrushRegistryData, PRESETS};
-use crate::document::{Document, MAX_DRAW_LAYERS};
+use crate::document::{render_layer_thumbnail_argb, Document, MAX_DRAW_LAYERS};
+use crate::layer::BlendMode;
 use crate::project;
 use crate::project_v2::{self, ProjectMeta, ProjectSnapshot};
 use crate::stabilizer::StrokeStabilizer;
@@ -12,7 +13,7 @@ use crossbeam_channel::{unbounded, Receiver, RecvTimeoutError, Sender};
 use glam::Vec2;
 use parking_lot::Mutex;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "android")]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
@@ -56,6 +57,21 @@ pub enum EngineCmd {
     SetLayerOpacity { id: u32, opacity: f32 },
     EndLayerOpacity,
     SetBackgroundColor(u32),
+    /// v0.4 FR-401: commit a layer blend mode (pushes one undo step).
+    SetLayerBlendMode { id: u32, mode: u32, reply: Sender<bool> },
+    /// v0.4 FR-401: live dropdown-scroll preview without history.
+    PreviewLayerBlendMode { id: u32, mode: u32 },
+    /// v0.4 FR-401: restore the mode active before the preview began.
+    CancelLayerBlendPreview { id: u32 },
+    /// v0.4 FR-402: alpha lock toggle.
+    SetLayerAlphaLocked { id: u32, locked: bool, reply: Sender<bool> },
+    /// v0.4 FR-403 structural operations (document bottom->top indices).
+    MoveLayer { from_index: u32, to_index: u32, reply: Sender<bool> },
+    DuplicateLayer { id: u32, reply: Sender<i32> },
+    MergeLayerDown { id: u32, reply: Sender<bool> },
+    MergeVisibleLayers { reply: Sender<bool> },
+    ClearLayer { id: u32, reply: Sender<bool> },
+    RenderLayerThumbnail { layer_id: u32, size_px: u32, reply: Sender<Vec<i32>> },
     Undo { reply: Sender<bool> },
     Redo { reply: Sender<bool> },
     SaveProject { path: String, reply: Sender<bool> },
@@ -234,6 +250,9 @@ struct LayerUi {
     is_background: bool,
     selected: bool,
     tile_count: usize,
+    blend_mode: u32,
+    alpha_locked: bool,
+    content_revision: u64,
 }
 
 #[derive(Serialize)]
@@ -315,6 +334,9 @@ struct EngineState {
     storage_dir: Option<PathBuf>,
     autosave_due: Option<Instant>,
     layer_opacity_gesture: Option<(u32, f32)>,
+    blend_preview_original: Option<(u32, BlendMode)>,
+    content_revs: HashMap<u32, u64>,
+    next_content_rev: u64,
     messages: Vec<UiMessage>,
     message_seq: u64,
     saved_seq: u64,
@@ -347,7 +369,29 @@ impl EngineState {
     }
 
     fn snapshot(&self) -> ProjectSnapshot {
-        ProjectSnapshot::from_document(&self.doc, &self.project_name, self.project_created_at)
+        let mut snap =
+            ProjectSnapshot::from_document(&self.doc, &self.project_name, self.project_created_at);
+        // A live blend-mode dropdown preview is a transient visual change only:
+        // never persist it until the user confirms the selection.
+        if let Some((pid, orig)) = self.blend_preview_original {
+            if let Some(layer) = snap.layers.iter_mut().find(|l| l.id == pid) {
+                layer.blend_mode = orig;
+            }
+            if let Some(meta) = snap.meta.layers.iter_mut().find(|l| l.id == pid) {
+                meta.blend_mode = orig;
+            }
+        }
+        snap
+    }
+
+    /// Restores the pre-preview blend mode of the layer currently being
+    /// previewed in the blend-mode picker (if any) before a real edit.
+    fn cancel_blend_preview(&mut self) {
+        if let Some((pid, orig)) = self.blend_preview_original.take() {
+            if self.doc.set_layer_blend_mode_preview(pid, orig) {
+                self.paint_dirty = true;
+            }
+        }
     }
 
     fn check_autosave(&mut self) {
@@ -418,7 +462,34 @@ impl EngineState {
 
     fn after_history_change(&mut self) {
         self.layer_opacity_gesture = None;
+        self.blend_preview_original = None;
         self.invalidate_gpu();
+        self.bump_all_content_revs();
+        self.schedule_autosave();
+    }
+
+    fn bump_layer_content_rev(&mut self, layer_id: u32) {
+        self.next_content_rev += 1;
+        self.content_revs.insert(layer_id, self.next_content_rev);
+    }
+
+    fn bump_all_content_revs(&mut self) {
+        let ids: Vec<u32> = self.doc.layers.iter().map(|l| l.id).collect();
+        for id in ids {
+            self.bump_layer_content_rev(id);
+        }
+    }
+
+    fn layer_content_rev(&self, layer_id: u32) -> u64 {
+        self.content_revs.get(&layer_id).copied().unwrap_or(0)
+    }
+
+    /// Shared post-structural-op bookkeeping: drop GPU tile cache, repaint,
+    /// refresh thumbnails and schedule an autosave.
+    fn after_structural_change(&mut self) {
+        self.layer_opacity_gesture = None;
+        self.invalidate_gpu();
+        self.bump_all_content_revs();
         self.schedule_autosave();
     }
 
@@ -476,6 +547,9 @@ impl EngineState {
                 is_background: l.is_background,
                 selected: l.id == self.doc.active_layer_id,
                 tile_count: l.tile_count(),
+                blend_mode: l.blend_mode.as_u32(),
+                alpha_locked: l.alpha_locked,
+                content_revision: self.layer_content_rev(l.id),
             })
             .collect();
         let start = self.messages.len().saturating_sub(8);
@@ -569,6 +643,7 @@ impl EngineState {
             Ok(result) => {
                 if !result.touched_tiles.is_empty() {
                     self.mark_tiles(result.layer_id, result.touched_tiles);
+                    self.bump_layer_content_rev(result.layer_id);
                     self.schedule_autosave();
                 }
                 result.elapsed_ms as i32
@@ -680,6 +755,7 @@ impl EngineState {
                 self.mark_tiles(layer_id, tiles);
                 if self.doc.end_stroke().is_some() {
                     self.paint_dirty = true;
+                    self.bump_layer_content_rev(layer_id);
                     self.schedule_autosave();
                 }
             }
@@ -797,8 +873,11 @@ impl EngineState {
         self.project_created_at = created;
         self.project_path = path;
         self.layer_opacity_gesture = None;
+        self.blend_preview_original = None;
+        self.content_revs.clear();
         self.stabilizer.reset();
         self.invalidate_gpu();
+        self.bump_all_content_revs();
         self.schedule_autosave();
     }
 
@@ -958,20 +1037,23 @@ impl EngineState {
                 let _ = reply.send(result);
             }
             EngineCmd::AddLayer { reply } => {
+                self.cancel_blend_preview();
                 let result = match self.doc.add_layer() {
                     Some(id) => {
-                        self.paint_dirty = true;
+                        self.invalidate_gpu();
+                        self.bump_layer_content_rev(id);
                         self.schedule_autosave();
                         id as i32
                     }
                     None => {
-                        self.push_message(format!("最多支持 {} 个绘图层", MAX_DRAW_LAYERS));
+                        self.push_message(format!("已达当前版本 {} 层上限", MAX_DRAW_LAYERS));
                         -1
                     }
                 };
                 let _ = reply.send(result);
             }
             EngineCmd::DeleteLayer { id, reply } => {
+                self.cancel_blend_preview();
                 let ok = self.doc.delete_layer(id);
                 if ok {
                     #[cfg(target_os = "android")]
@@ -979,6 +1061,7 @@ impl EngineState {
                         renderer.remove_layer(id);
                     }
                     self.dirty_tiles.retain(|(layer_id, _)| *layer_id != id);
+                    self.content_revs.remove(&id);
                     self.paint_dirty = true;
                     self.schedule_autosave();
                 } else if let Some(layer) = self.doc.layer(id) {
@@ -1029,12 +1112,154 @@ impl EngineState {
                 }
             }
             EngineCmd::SetBackgroundColor(argb) => {
+                let bg_id = self
+                    .doc
+                    .layers
+                    .iter()
+                    .find(|l| l.is_background)
+                    .map(|l| l.id);
                 if self.doc.set_background_color(argb) {
                     self.paint_dirty = true;
+                    if let Some(id) = bg_id {
+                        self.bump_layer_content_rev(id);
+                    }
                     self.schedule_autosave();
                 }
             }
+            EngineCmd::SetLayerBlendMode { id, mode, reply } => {
+                let mode = BlendMode::from_u32(mode);
+                let had_preview = self.blend_preview_original.is_some();
+                self.cancel_blend_preview();
+                let ok = self.doc.set_layer_blend_mode(id, mode);
+                if ok || had_preview {
+                    self.paint_dirty = true;
+                }
+                if ok {
+                    self.schedule_autosave();
+                } else if self.doc.layer(id).map(|l| l.is_background).unwrap_or(false) {
+                    self.push_message("背景纸层不支持混合模式");
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::PreviewLayerBlendMode { id, mode } => {
+                let mode = BlendMode::from_u32(mode);
+                if let Some((pid, orig)) = self.blend_preview_original {
+                    if pid != id {
+                        self.doc.set_layer_blend_mode_preview(pid, orig);
+                    }
+                }
+                let orig = match self.blend_preview_original {
+                    Some((pid, orig)) if pid == id => Some(orig),
+                    _ => self.doc.layer(id).map(|l| l.blend_mode),
+                };
+                if let Some(orig) = orig {
+                    if self.doc.set_layer_blend_mode_preview(id, mode) {
+                        self.blend_preview_original = Some((id, orig));
+                        self.paint_dirty = true;
+                    }
+                }
+            }
+            EngineCmd::CancelLayerBlendPreview { id } => {
+                if let Some((pid, _)) = self.blend_preview_original {
+                    if pid == id {
+                        self.cancel_blend_preview();
+                    }
+                }
+            }
+            EngineCmd::SetLayerAlphaLocked { id, locked, reply } => {
+                let ok = self.doc.set_layer_alpha_locked(id, locked);
+                if ok {
+                    self.paint_dirty = true;
+                    self.schedule_autosave();
+                } else if self.doc.layer(id).map(|l| l.is_background).unwrap_or(false) {
+                    self.push_message("背景纸层已锁定，不能修改");
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::MoveLayer { from_index, to_index, reply } => {
+                self.cancel_blend_preview();
+                let ok = self.doc.move_layer(from_index as usize, to_index as usize);
+                if ok {
+                    if from_index != to_index {
+                        self.invalidate_gpu();
+                        self.schedule_autosave();
+                    }
+                } else {
+                    let touches_background = from_index == 0 || to_index == 0;
+                    if touches_background {
+                        self.push_message("背景纸层已锁定，不能删除或移动");
+                    } else {
+                        self.push_message("无法移动图层");
+                    }
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::DuplicateLayer { id, reply } => {
+                self.cancel_blend_preview();
+                let result = match self.doc.duplicate_layer(id) {
+                    Ok(new_id) => {
+                        self.after_structural_change();
+                        new_id as i32
+                    }
+                    Err(msg) => {
+                        self.push_message(msg);
+                        -1
+                    }
+                };
+                let _ = reply.send(result);
+            }
+            EngineCmd::MergeLayerDown { id, reply } => {
+                self.cancel_blend_preview();
+                let ok = match self.doc.merge_layer_down(id) {
+                    Ok(()) => {
+                        self.after_structural_change();
+                        true
+                    }
+                    Err(msg) => {
+                        self.push_message(msg);
+                        false
+                    }
+                };
+                let _ = reply.send(ok);
+            }
+            EngineCmd::MergeVisibleLayers { reply } => {
+                self.cancel_blend_preview();
+                let ok = match self.doc.merge_visible_layers() {
+                    Ok(()) => {
+                        self.after_structural_change();
+                        true
+                    }
+                    Err(msg) => {
+                        self.push_message(msg);
+                        false
+                    }
+                };
+                let _ = reply.send(ok);
+            }
+            EngineCmd::ClearLayer { id, reply } => {
+                self.cancel_blend_preview();
+                let ok = self.doc.clear_layer(id);
+                if ok {
+                    self.after_structural_change();
+                } else if self.doc.layer(id).map(|l| l.is_background).unwrap_or(false) {
+                    self.push_message("背景纸层不能清空");
+                } else {
+                    self.push_message("未找到当前图层");
+                }
+                let _ = reply.send(ok);
+            }
+            EngineCmd::RenderLayerThumbnail { layer_id, size_px, reply } => {
+                let result = match self.doc.layer(layer_id) {
+                    Some(layer) => render_layer_thumbnail_argb(layer, size_px)
+                        .into_iter()
+                        .map(|v| v as i32)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let _ = reply.send(result);
+            }
             EngineCmd::Undo { reply } => {
+                self.cancel_blend_preview();
                 let ok = self.doc.undo();
                 if ok {
                     self.after_history_change();
@@ -1042,6 +1267,7 @@ impl EngineState {
                 let _ = reply.send(ok);
             }
             EngineCmd::Redo { reply } => {
+                self.cancel_blend_preview();
                 let ok = self.doc.redo();
                 if ok {
                     self.after_history_change();
@@ -1300,6 +1526,9 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         storage_dir,
         autosave_due: None,
         layer_opacity_gesture: None,
+        blend_preview_original: None,
+        content_revs: HashMap::new(),
+        next_content_rev: 0,
         messages: Vec::new(),
         message_seq: 0,
         saved_seq: 0,

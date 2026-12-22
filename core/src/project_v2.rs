@@ -11,7 +11,7 @@
 //! one-time gallery migration can never lose old work.
 
 use crate::document::{composite_layers_rgba, Document};
-use crate::layer::Layer;
+use crate::layer::{BlendMode, Layer};
 use crate::project;
 use crate::tile::{TileCoord, TileData, TILE_BYTE_SIZE, TILE_SIZE_I32};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,10 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROJECT_MAGIC: &[u8; 8] = b"CONIPROJ";
-pub const PROJECT_VERSION: u32 = 1;
+/// v0.4 writes format version 2 (adds blend mode + alpha lock). Version 1
+/// files written by v0.2/v0.3 stay readable through the V1 shadow structs.
+pub const PROJECT_VERSION: u32 = 2;
+pub const MIN_READ_VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 32;
 pub const THUMB_SIZE: u32 = 256;
 pub const THUMB_QUALITY: u8 = 85;
@@ -35,10 +38,75 @@ pub struct LayerMeta {
     pub name: String,
     pub is_visible: bool,
     pub is_locked: bool,
+    pub blend_mode: BlendMode,
+    pub alpha_locked: bool,
     pub opacity: f32,
     pub solid_color: u32,
     pub is_background: bool,
     pub tile_count: u32,
+}
+
+/// On-disk metadata schema for PROJECT_VERSION 1 (v0.2/v0.3). Never change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LayerMetaV1 {
+    id: u32,
+    name: String,
+    is_visible: bool,
+    is_locked: bool,
+    opacity: f32,
+    solid_color: u32,
+    is_background: bool,
+    tile_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProjectMetaV1 {
+    name: String,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    bg_color: u32,
+    stabilizer_level: f32,
+    active_layer_id: u32,
+    next_layer_id: u32,
+    next_layer_number: u32,
+    created_at_ms: i64,
+    modified_at_ms: i64,
+    layers: Vec<LayerMetaV1>,
+}
+
+impl From<ProjectMetaV1> for ProjectMeta {
+    fn from(v1: ProjectMetaV1) -> Self {
+        ProjectMeta {
+            name: v1.name,
+            width: v1.width,
+            height: v1.height,
+            dpi: v1.dpi,
+            bg_color: v1.bg_color,
+            stabilizer_level: v1.stabilizer_level,
+            active_layer_id: v1.active_layer_id,
+            next_layer_id: v1.next_layer_id,
+            next_layer_number: v1.next_layer_number,
+            created_at_ms: v1.created_at_ms,
+            modified_at_ms: v1.modified_at_ms,
+            layers: v1
+                .layers
+                .into_iter()
+                .map(|l| LayerMeta {
+                    id: l.id,
+                    name: l.name,
+                    is_visible: l.is_visible,
+                    is_locked: l.is_locked,
+                    blend_mode: BlendMode::Normal,
+                    alpha_locked: false,
+                    opacity: l.opacity,
+                    solid_color: l.solid_color,
+                    is_background: l.is_background,
+                    tile_count: l.tile_count,
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +140,8 @@ impl ProjectMeta {
                     "name": l.name,
                     "isVisible": l.is_visible,
                     "isLocked": l.is_locked,
+                    "blendMode": l.blend_mode.as_u32(),
+                    "alphaLocked": l.alpha_locked,
                     "opacity": l.opacity,
                     "solidColor": l.solid_color,
                     "isBackground": l.is_background,
@@ -114,6 +184,8 @@ impl ProjectSnapshot {
                 name: l.name.clone(),
                 is_visible: l.is_visible,
                 is_locked: l.is_locked,
+                blend_mode: l.blend_mode,
+                alpha_locked: l.alpha_locked,
                 opacity: l.opacity,
                 solid_color: l.solid_color,
                 is_background: l.is_background,
@@ -154,8 +226,19 @@ fn write_header(
     dpi: u32,
     thumb_len: usize,
 ) -> Result<(), String> {
+    write_header_version(out, PROJECT_VERSION, width, height, dpi, thumb_len)
+}
+
+fn write_header_version(
+    out: &mut Vec<u8>,
+    version: u32,
+    width: u32,
+    height: u32,
+    dpi: u32,
+    thumb_len: usize,
+) -> Result<(), String> {
     out.extend_from_slice(PROJECT_MAGIC);
-    out.extend_from_slice(&PROJECT_VERSION.to_le_bytes());
+    out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
     out.extend_from_slice(&dpi.to_le_bytes());
@@ -336,6 +419,7 @@ pub fn save_snapshot(path: &Path, snap: &ProjectSnapshot) -> Result<(), String> 
 }
 
 struct Header {
+    version: u32,
     width: u32,
     height: u32,
     dpi: u32,
@@ -350,7 +434,7 @@ fn read_header(file: &mut File) -> Result<Header, String> {
         return Err("不是有效的 ConiPainter v0.2 工程文件".to_string());
     }
     let version = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-    if version != PROJECT_VERSION {
+    if !(MIN_READ_VERSION..=PROJECT_VERSION).contains(&version) {
         return Err(format!("不支持的工程版本: {}", version));
     }
     let width = u32::from_le_bytes([header[12], header[13], header[14], header[15]]);
@@ -364,6 +448,7 @@ fn read_header(file: &mut File) -> Result<Header, String> {
         return Err("缩略图长度非法".to_string());
     }
     Ok(Header {
+        version,
         width,
         height,
         dpi: dpi.clamp(36, 600),
@@ -371,7 +456,7 @@ fn read_header(file: &mut File) -> Result<Header, String> {
     })
 }
 
-fn read_meta(file: &mut File) -> Result<ProjectMeta, String> {
+fn read_meta(file: &mut File, version: u32) -> Result<ProjectMeta, String> {
     let mut len_buf = [0u8; 4];
     file.read_exact(&mut len_buf)
         .map_err(|e| format!("读取元数据长度失败: {}", e))?;
@@ -384,8 +469,13 @@ fn read_meta(file: &mut File) -> Result<ProjectMeta, String> {
         .map_err(|e| format!("读取元数据失败: {}", e))?;
     let raw = lz4_flex::decompress_size_prepended(&packed)
         .map_err(|e| format!("元数据解压失败: {}", e))?;
-    let meta: ProjectMeta =
-        bincode::deserialize(&raw).map_err(|e| format!("元数据解析失败: {}", e))?;
+    let meta: ProjectMeta = if version <= 1 {
+        let v1: ProjectMetaV1 =
+            bincode::deserialize(&raw).map_err(|e| format!("元数据解析失败: {}", e))?;
+        v1.into()
+    } else {
+        bincode::deserialize(&raw).map_err(|e| format!("元数据解析失败: {}", e))?
+    };
     if meta.layers.is_empty() {
         return Err("工程缺少图层".to_string());
     }
@@ -410,7 +500,7 @@ pub fn read_project_meta(path: &Path) -> Result<ProjectMeta, String> {
     let mut skip = vec![0u8; header.thumb_len];
     file.read_exact(&mut skip)
         .map_err(|e| format!("读取缩略图失败: {}", e))?;
-    read_meta(&mut file)
+    read_meta(&mut file, header.version)
 }
 
 pub fn load_document(path: &Path) -> Result<(Document, ProjectMeta), String> {
@@ -419,7 +509,7 @@ pub fn load_document(path: &Path) -> Result<(Document, ProjectMeta), String> {
     let mut thumb = vec![0u8; header.thumb_len];
     file.read_exact(&mut thumb)
         .map_err(|e| format!("读取缩略图失败: {}", e))?;
-    let meta = read_meta(&mut file)?;
+    let meta = read_meta(&mut file, header.version)?;
 
     let width = header.width;
     let height = header.height;
@@ -442,6 +532,8 @@ pub fn load_document(path: &Path) -> Result<(Document, ProjectMeta), String> {
             name: lm.name.clone(),
             is_visible: lm.is_visible,
             is_locked: lm.is_locked,
+            alpha_locked: if lm.is_background { false } else { lm.alpha_locked },
+            blend_mode: if lm.is_background { BlendMode::Normal } else { lm.blend_mode },
             opacity: lm.opacity.clamp(0.0, 1.0),
             solid_color: lm.solid_color,
             is_background: lm.is_background,
@@ -532,7 +624,7 @@ where
     let mut thumb = vec![0u8; header.thumb_len];
     file.read_exact(&mut thumb)
         .map_err(|e| format!("读取缩略图失败: {}", e))?;
-    let mut meta = read_meta(&mut file)?;
+    let mut meta = read_meta(&mut file, header.version)?;
     let mut rest = Vec::new();
     file.read_to_end(&mut rest)
         .map_err(|e| format!("读取图块流失败: {}", e))?;
@@ -570,7 +662,7 @@ pub fn duplicate_project(src: &Path, dst: &Path, name: &str) -> Result<ProjectMe
     let mut thumb = vec![0u8; header.thumb_len];
     file.read_exact(&mut thumb)
         .map_err(|e| format!("读取缩略图失败: {}", e))?;
-    let mut meta = read_meta(&mut file)?;
+    let mut meta = read_meta(&mut file, header.version)?;
     let mut rest = Vec::new();
     file.read_to_end(&mut rest)
         .map_err(|e| format!("读取图块流失败: {}", e))?;
@@ -631,6 +723,83 @@ fn random_suffix() -> u32 {
     now_ms().hash(&mut hasher);
     std::thread::current().id().hash(&mut hasher);
     (hasher.finish() & 0xFFFF) as u32
+}
+
+
+/// Writes a legacy PROJECT_VERSION 1 file (v0.2/v0.3 layout) for backward
+/// compatibility tests. Existing user data is never touched.
+#[cfg(test)]
+pub(crate) fn write_v1_for_test(path: &Path, snap: &ProjectSnapshot) -> Result<(), String> {
+    let meta_v1 = ProjectMetaV1 {
+        name: snap.meta.name.clone(),
+        width: snap.meta.width,
+        height: snap.meta.height,
+        dpi: snap.meta.dpi,
+        bg_color: snap.meta.bg_color,
+        stabilizer_level: snap.meta.stabilizer_level,
+        active_layer_id: snap.meta.active_layer_id,
+        next_layer_id: snap.meta.next_layer_id,
+        next_layer_number: snap.meta.next_layer_number,
+        created_at_ms: snap.meta.created_at_ms,
+        modified_at_ms: snap.meta.modified_at_ms,
+        layers: snap
+            .meta
+            .layers
+            .iter()
+            .map(|l| LayerMetaV1 {
+                id: l.id,
+                name: l.name.clone(),
+                is_visible: l.is_visible,
+                is_locked: l.is_locked,
+                opacity: l.opacity,
+                solid_color: l.solid_color,
+                is_background: l.is_background,
+                tile_count: l.tile_count,
+            })
+            .collect(),
+    };
+    let thumb = render_thumbnail(snap)?;
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    write_header_version(
+        &mut header,
+        1,
+        snap.meta.width,
+        snap.meta.height,
+        snap.meta.dpi,
+        thumb.len(),
+    )?;
+    let meta_bytes = bincode::serialize(&meta_v1).map_err(|e| format!("元数据序列化失败: {}", e))?;
+    let meta_packed = lz4_flex::compress_prepend_size(&meta_bytes);
+    let mut tiles: Vec<(u32, TileCoord, &Arc<TileData>)> = Vec::new();
+    for layer in &snap.layers {
+        if layer.is_background {
+            continue;
+        }
+        let mut coords: Vec<&TileCoord> = layer.tiles.keys().collect();
+        coords.sort();
+        for coord in coords {
+            tiles.push((layer.id, *coord, &layer.tiles[coord]));
+        }
+    }
+    atomic_write_stream(path, |out| {
+        out.write_all(&header).map_err(|e| e.to_string())?;
+        out.write_all(&thumb).map_err(|e| e.to_string())?;
+        let meta_len = u32::try_from(meta_packed.len()).map_err(|_| "元数据过大".to_string())?;
+        out.write_all(&meta_len.to_le_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(&meta_packed).map_err(|e| e.to_string())?;
+        let count = u32::try_from(tiles.len()).map_err(|_| "图块数量过大".to_string())?;
+        out.write_all(&count.to_le_bytes()).map_err(|e| e.to_string())?;
+        for (layer_id, coord, arc) in &tiles {
+            let packed = lz4_flex::compress(&arc.pixels);
+            out.write_all(&layer_id.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&coord.x.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&coord.y.to_le_bytes()).map_err(|e| e.to_string())?;
+            let len = u32::try_from(packed.len()).map_err(|_| "图块数据过大".to_string())?;
+            out.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&packed).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
 }
 
 /// Best-effort path for a new project file.
