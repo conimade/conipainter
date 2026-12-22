@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.6.0
+
+- **FR-601 纸纹系统**：内置 15 款 512×512 单通道（GL_R8）无缝高度图纸纹（冷压/热压水彩纸、细纹素描纸、粗糙炭笔纸、亚麻画布、和纸、棉浆纸等），按需懒生成与上传，当前纸纹显存占用 ≤256KB；纸纹卡片网格带灰度浮雕缩略图，一键切换，旧笔画像素视为已干燥不受切换影响。
+- **FR-602 纸纹控制台**：新增 `PaperConfig`（缩放 0.25–4.0、对比度 0.1–2.0、亮度偏移 -0.5–0.5、旋转 0–360°、凹凸反转、纸纹微浮雕开关）与 `BrushGrainParams`（纸纹穿透开关、穿透强度、压感联动）；铅笔/水彩默认开启 0.55 穿透，G 笔默认关闭；控制台顶部 120dp 实时墨水微粒预览（25%/55%/90% 三档压力，随参数 60fps 重绘），手机端为底部抽屉，平板端为可拖出/吸附停靠的可分离浮动面板，顶部工具栏显示当前纸纹名称。
+- **FR-603 物理纸纹算法**：以世界坐标 UV（`world_to_paper_uv`）跨瓦片连续采样，CPU 光栅化与预测笔画着色器采用同一物理阈值模型 `threshold = 1 - effectiveInk`、`smoothstep(threshold-0.15, threshold+0.15, h)`、`effectiveInk = clamp(grainPenetration * mix(1, pressure, pressureToGrain), 0.02, 1)`，轻压仅挂住纸峰、重压填满纸谷；每支画笔独立记忆纸纹参数并随 `brush_presets.json` 向后兼容保存。
+- **FR-604 自定义纸纹与 v0.6 工程格式**：可从相册选择照片，降采样 512²、灰度、高通滤波、64px 边缘对称融合生成无缝高度图，导入后自动生成卡片并立即应用；转换 PNG 经 JNI 导入，独立缓存原子写入 `custom_paper_v1.raw`。`.coniproj` 升级为 **v3**：在 32 字节头部后追加 `PaperConfig` 块与可选内嵌 LZ4 压缩 512² 高度图；仍只读兼容 v0.1–v0.5 工程（缺失纸纹默认“细纹素描纸”），仅在首次保存时无损升级。
+- **纸纹微浮雕**：背景纸面由 GPU 着色器按约 3% 法线差异叠加微浮雕（透明 PNG 导出自动忽略），可在纸纹面板开关。
+- 新增 JNI 接口：`nativeSetActivePaper`、`nativeUpdatePaperParams`、`nativeSetBrushGrainParams`、`nativeImportCustomPaper`，以及辅助预览/缩略图接口 `nativeRenderPaperThumbnail`、`nativeRenderPaperPreview`。
+
 ## v0.5.0
 
 - **FR-501 手写笔预测管线**：批处理全部 `MotionEvent` 历史采样并接入 `androidx.input:input-motionprediction` 的 `MotionEventPredictor` 预测点；Rust 新增 `StylusSample` 批量 JNI（`nativeOnStylusBatchEvent`），真实点光栅化到瓦片，预测点仅绘制到独立临时 FBO 并在下一帧清空/覆盖，零残留、不污染画布与撤销历史。

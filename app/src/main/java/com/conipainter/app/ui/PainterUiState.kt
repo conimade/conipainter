@@ -29,6 +29,8 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         const val COLOR_FLOAT_H = 314f
         const val LAYER_FLOAT_W = 280f
         const val LAYER_FLOAT_H = 440f
+        const val PAPER_FLOAT_W = 360f
+        const val PAPER_FLOAT_H = 540f
         const val SNAP_EDGE_DP = 24f
     }
 
@@ -83,6 +85,11 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
     var layerFloating by mutableStateOf(false)
     var layerFloatX by mutableFloatStateOf(0f)
     var layerFloatY by mutableFloatStateOf(0f)
+    /** v0.6 FR-602: paper console drawer (compact) / side panel or floating window (tablet). */
+    var paperPanelOpen by mutableStateOf(false)
+    var paperFloating by mutableStateOf(false)
+    var paperFloatX by mutableFloatStateOf(0f)
+    var paperFloatY by mutableFloatStateOf(0f)
 
     fun toggleFullscreen() {
         fullscreen = !fullscreen
@@ -90,6 +97,7 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
             colorPopupOpen = false
             colorFloating = false
             stylusSettingsOpen = false
+            paperPanelOpen = false
         }
     }
 
@@ -115,6 +123,18 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         layerPanelOpen = true
     }
 
+    fun detachPaperPanel(x: Float, y: Float) {
+        paperFloating = true
+        paperPanelOpen = true
+        paperFloatX = x
+        paperFloatY = y
+    }
+
+    fun dockPaperPanel() {
+        paperFloating = false
+        paperPanelOpen = true
+    }
+
     fun clampFloatingPanels(screenW: Float, screenH: Float) {
         if (colorFloating) {
             val maxX = (screenW - COLOR_FLOAT_W).coerceAtLeast(0f)
@@ -127,6 +147,12 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
             val maxY = (screenH - LAYER_FLOAT_H).coerceAtLeast(0f)
             layerFloatX = layerFloatX.coerceIn(0f, maxX)
             layerFloatY = layerFloatY.coerceIn(0f, maxY)
+        }
+        if (paperFloating) {
+            val maxX = (screenW - PAPER_FLOAT_W).coerceAtLeast(0f)
+            val maxY = (screenH - PAPER_FLOAT_H).coerceAtLeast(0f)
+            paperFloatX = paperFloatX.coerceIn(0f, maxX)
+            paperFloatY = paperFloatY.coerceIn(0f, maxY)
         }
     }
 
@@ -146,6 +172,17 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         if (layerFloatX < SNAP_EDGE_DP || right < SNAP_EDGE_DP) {
             layerFloating = false
             layerPanelOpen = true
+            return true
+        }
+        return false
+    }
+
+    fun snapPaperPanelIfNearEdge(screenW: Float): Boolean {
+        if (!paperFloating) return false
+        val right = screenW - (paperFloatX + PAPER_FLOAT_W)
+        if (paperFloatX < SNAP_EDGE_DP || right < SNAP_EDGE_DP) {
+            paperFloating = false
+            paperPanelOpen = true
             return true
         }
         return false

@@ -347,6 +347,8 @@ pub struct PredictedDab {
     pub angle_rad: f32,
     pub hardness: f32,
     pub opacity: f32,
+    /// v0.6 FR-603 dab pressure for the paper grain threshold preview.
+    pub pressure: f32,
 }
 
 /// Transient predicted-stroke overlay model (FR-501). Predicted samples are

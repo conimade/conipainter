@@ -4,6 +4,10 @@ use crate::brush_preset::{
 };
 use crate::document::{render_layer_thumbnail_argb, Document, MAX_DRAW_LAYERS};
 use crate::layer::BlendMode;
+use crate::paper::{
+    generate_custom_paper_from_png, load_custom_paper_cache, render_paper_preview,
+    render_paper_thumbnail, save_custom_paper_cache_atomic, texture_for, BrushGrainParams, PaperId,
+};
 use crate::project;
 use crate::project_v2::{self, ProjectMeta, ProjectSnapshot};
 use crate::stabilizer::StrokeStabilizer;
@@ -24,6 +28,7 @@ use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "android")]
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -120,6 +125,38 @@ pub enum EngineCmd {
         palm_mode: u8,
         side_button_action: u8,
         hover_cursor_enabled: bool,
+    },
+    // ------------------------------------------------------------ v0.6 paper
+    /// FR-601/FR-602: one-tap switch to a built-in or imported paper.
+    SetActivePaper(u32),
+    /// FR-602: live paper console sliders/toggles.
+    UpdatePaperParams {
+        scale: f32,
+        contrast: f32,
+        brightness: f32,
+        angle_deg: f32,
+        invert: bool,
+        show_relief: bool,
+    },
+    /// FR-602: per-brush grain linkage (persisted in brush_presets.json).
+    SetBrushGrainParams {
+        enabled: bool,
+        penetration: f32,
+        pressure_weight: f32,
+    },
+    /// FR-604: photo -> seamless 512x512 custom height map.
+    ImportCustomPaper { path: String, reply: Sender<bool> },
+    /// FR-601: grayscale relief card thumbnail for the paper grid.
+    RenderPaperThumbnail {
+        paper_id: u32,
+        size_px: u32,
+        reply: Sender<Vec<i32>>,
+    },
+    /// FR-602: 120dp live light/medium/heavy pressure macro preview.
+    RenderPaperPreview {
+        width_px: u32,
+        height_px: u32,
+        reply: Sender<Vec<i32>>,
     },
 }
 
@@ -306,6 +343,36 @@ struct BrushPresetUi {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct PaperInfoUi {
+    id: u32,
+    name: String,
+    builtin: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PaperUi {
+    active_paper: u32,
+    scale: f32,
+    contrast: f32,
+    brightness: f32,
+    angle_deg: f32,
+    invert: bool,
+    show_paper_relief: bool,
+    custom_available: bool,
+    papers: Vec<PaperInfoUi>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BrushGrainUi {
+    enabled: bool,
+    penetration: f32,
+    pressure_weight: f32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct UiSnapshot {
     canvas_width: u32,
     canvas_height: u32,
@@ -353,6 +420,26 @@ struct UiSnapshot {
     side_button_action: u8,
     hover_cursor_enabled: bool,
     predicted_active: bool,
+    // v0.6 paper console state
+    paper: PaperUi,
+    brush_grain: BrushGrainUi,
+}
+
+#[derive(PartialEq)]
+struct PreviewKey {
+    width: u32,
+    height: u32,
+    paper: u32,
+    scale: u32,
+    contrast: u32,
+    brightness: u32,
+    angle: u32,
+    invert: bool,
+    relief: bool,
+    grain_enabled: bool,
+    penetration: u32,
+    pressure_weight: u32,
+    custom_ptr: usize,
 }
 
 struct EngineState {
@@ -402,6 +489,9 @@ struct EngineState {
     predicted: PredictedOverlay,
     /// Previous (preset, tool) while a flipped eraser tip is active.
     eraser_tip_override: Option<(BrushId, Tool)>,
+    // v0.6 paper console preview cache
+    preview_key: Option<PreviewKey>,
+    preview_pixels: Vec<i32>,
 }
 
 impl EngineState {
@@ -558,6 +648,66 @@ impl EngineState {
         self.brushes.active_params()
     }
 
+    /// v0.6 FR-602: keeps Document.brush_grain in sync with the currently
+    /// selected brush's persisted grain linkage.
+    fn sync_brush_grain(&mut self) {
+        let id = self.brushes.selected();
+        self.doc.brush_grain = self.brushes.grain(id);
+    }
+
+    fn paper_preview(&mut self, width_px: u32, height_px: u32) -> Vec<i32> {
+        let w = width_px.clamp(64, 1024);
+        let h = height_px.clamp(48, 512);
+        let config = self.doc.paper.sanitized();
+        let mut grain = self.doc.brush_grain.sanitized();
+        // The macro preview always demonstrates the paper grain threshold;
+        // if the selected brush disabled grain, fall back to calm defaults so
+        // the panel still previews the paper itself.
+        if !grain.grain_enabled {
+            if grain.grain_penetration <= 0.0 {
+                grain.grain_penetration = 0.55;
+            }
+            if grain.pressure_to_grain <= 0.0 {
+                grain.pressure_to_grain = 0.5;
+            }
+            grain.grain_enabled = true;
+        }
+        let custom_ptr = self
+            .doc
+            .custom_paper
+            .as_ref()
+            .map(|c| Arc::as_ptr(c) as usize)
+            .unwrap_or(0);
+        let key = PreviewKey {
+            width: w,
+            height: h,
+            paper: config.active_paper.as_u32(),
+            scale: config.scale.to_bits(),
+            contrast: config.contrast.to_bits(),
+            brightness: config.brightness.to_bits(),
+            angle: config.angle_deg.to_bits(),
+            invert: config.invert,
+            relief: config.show_paper_relief,
+            grain_enabled: grain.grain_enabled,
+            penetration: grain.grain_penetration.to_bits(),
+            pressure_weight: grain.pressure_to_grain.to_bits(),
+            custom_ptr,
+        };
+        if self.preview_key.as_ref() == Some(&key) && !self.preview_pixels.is_empty() {
+            return self.preview_pixels.clone();
+        }
+        let pixels = match texture_for(config.active_paper, self.doc.custom_paper.as_ref()) {
+            Some(tex) => render_paper_preview(&config, &tex, &grain, w, h)
+                .into_iter()
+                .map(|c| c as i32)
+                .collect(),
+            None => Vec::new(),
+        };
+        self.preview_key = Some(key);
+        self.preview_pixels = pixels.clone();
+        pixels
+    }
+
     fn schedule_brush_settings_save(&mut self) {
         self.brush_settings_dirty = true;
         self.brush_settings_due = Some(Instant::now() + Duration::from_millis(400));
@@ -660,6 +810,32 @@ impl EngineState {
             })
             .collect();
         let start = self.messages.len().saturating_sub(8);
+        let papers = PaperId::ALL
+            .iter()
+            .map(|id| PaperInfoUi {
+                id: id.as_u32(),
+                name: id.name().to_string(),
+                builtin: *id != PaperId::CustomImported,
+            })
+            .collect();
+        let paper_cfg = self.doc.paper.sanitized();
+        let grain = self.doc.brush_grain.sanitized();
+        let paper = PaperUi {
+            active_paper: paper_cfg.active_paper.as_u32(),
+            scale: paper_cfg.scale,
+            contrast: paper_cfg.contrast,
+            brightness: paper_cfg.brightness,
+            angle_deg: paper_cfg.angle_deg,
+            invert: paper_cfg.invert,
+            show_paper_relief: paper_cfg.show_paper_relief,
+            custom_available: self.doc.custom_paper.is_some(),
+            papers,
+        };
+        let brush_grain = BrushGrainUi {
+            enabled: grain.grain_enabled,
+            penetration: grain.grain_penetration,
+            pressure_weight: grain.pressure_to_grain,
+        };
         let snapshot = UiSnapshot {
             canvas_width: self.doc.width,
             canvas_height: self.doc.height,
@@ -709,6 +885,8 @@ impl EngineState {
             side_button_action: self.stylus.side_button_action,
             hover_cursor_enabled: self.stylus.hover_cursor_enabled,
             predicted_active: !self.predicted.is_empty(),
+            paper,
+            brush_grain,
         };
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
     }
@@ -781,12 +959,14 @@ impl EngineState {
         let eraser = self.brushes.last_eraser();
         self.brushes.select(eraser);
         self.tool = Tool::Eraser;
+        self.sync_brush_grain();
     }
 
     fn end_eraser_tip_override(&mut self) {
         if let Some((prev_brush, prev_tool)) = self.eraser_tip_override.take() {
             self.brushes.select(prev_brush);
             self.tool = prev_tool;
+            self.sync_brush_grain();
             self.paint_dirty = true;
         }
     }
@@ -978,6 +1158,7 @@ impl EngineState {
                 },
                 hardness: (preset.hardness - map.softness).clamp(0.0, 1.0),
                 opacity: (opacity * preset.flow).clamp(0.0, 1.0),
+                pressure: d.pressure.clamp(0.0, 1.0),
             });
         }
         let layer_id = self
@@ -1302,8 +1483,14 @@ impl EngineState {
         self.hover_hovering = false;
         self.eraser_tip_override = None;
         self.content_revs.clear();
+        self.sync_brush_grain();
+        self.preview_key = None;
         self.invalidate_gpu();
         self.bump_all_content_revs();
+        if let (Some(dir), Some(tex)) = (self.storage_dir.as_deref(), self.doc.custom_paper.as_deref())
+        {
+            let _ = save_custom_paper_cache_atomic(dir, tex);
+        }
         self.schedule_autosave();
     }
 
@@ -1391,11 +1578,13 @@ impl EngineState {
                     Tool::Brush => {
                         let id = self.brushes.last_brush();
                         self.brushes.select(id);
+                        self.sync_brush_grain();
                         self.schedule_brush_settings_save();
                     }
                     Tool::Eraser => {
                         let id = self.brushes.last_eraser();
                         self.brushes.select(id);
+                        self.sync_brush_grain();
                         self.schedule_brush_settings_save();
                     }
                     Tool::Eyedropper | Tool::FloodFill => {}
@@ -1417,12 +1606,14 @@ impl EngineState {
                     } else {
                         Tool::Brush
                     };
+                    self.sync_brush_grain();
                     self.schedule_brush_settings_save();
                 }
             }
             EngineCmd::ResetBrushPreset { brush_id } => {
                 if let Some(id) = BrushId::from_u32(brush_id) {
                     self.brushes.reset(id);
+                    self.sync_brush_grain();
                     self.schedule_brush_settings_save();
                 }
             }
@@ -1812,6 +2003,101 @@ impl EngineState {
                     self.paint_dirty = true;
                 }
             }
+            EngineCmd::SetActivePaper(paper_id) => {
+                if let Some(id) = PaperId::from_u32(paper_id) {
+                    if id == PaperId::CustomImported && self.doc.custom_paper.is_none() {
+                        self.push_message("请先导入自定义纸纹");
+                    } else {
+                        self.doc.paper.active_paper = id;
+                        self.doc.paper.sanitize();
+                        self.preview_key = None;
+                        self.paint_dirty = true;
+                        self.schedule_autosave();
+                    }
+                }
+            }
+            EngineCmd::UpdatePaperParams {
+                scale,
+                contrast,
+                brightness,
+                angle_deg,
+                invert,
+                show_relief,
+            } => {
+                self.doc.paper.scale = scale;
+                self.doc.paper.contrast = contrast;
+                self.doc.paper.brightness = brightness;
+                self.doc.paper.angle_deg = angle_deg;
+                self.doc.paper.invert = invert;
+                self.doc.paper.show_paper_relief = show_relief;
+                self.doc.paper.sanitize();
+                self.preview_key = None;
+                self.paint_dirty = true;
+                self.schedule_autosave();
+            }
+            EngineCmd::SetBrushGrainParams {
+                enabled,
+                penetration,
+                pressure_weight,
+            } => {
+                let params = BrushGrainParams {
+                    grain_enabled: enabled,
+                    grain_penetration: penetration,
+                    pressure_to_grain: pressure_weight,
+                }
+                .sanitized();
+                let id = self.brushes.selected();
+                self.brushes.set_grain(id, params);
+                self.doc.brush_grain = self.brushes.grain(id);
+                self.preview_key = None;
+                self.schedule_brush_settings_save();
+                self.paint_dirty = true;
+            }
+            EngineCmd::ImportCustomPaper { path, reply } => {
+                let result = generate_custom_paper_from_png(Path::new(&path));
+                let ok = match result {
+                    Ok(tex) => {
+                        if let Some(dir) = self.storage_dir.as_deref() {
+                            let _ = save_custom_paper_cache_atomic(dir, &tex);
+                        }
+                        self.doc.custom_paper = Some(tex);
+                        self.doc.paper.active_paper = PaperId::CustomImported;
+                        self.doc.paper.sanitize();
+                        self.preview_key = None;
+                        self.paint_dirty = true;
+                        self.push_message("已导入自定义纸纹");
+                        self.schedule_autosave();
+                        true
+                    }
+                    Err(err) => {
+                        self.push_message(format!("导入纸纹失败: {}", err));
+                        false
+                    }
+                };
+                let _ = reply.send(ok);
+            }
+            EngineCmd::RenderPaperThumbnail {
+                paper_id,
+                size_px,
+                reply,
+            } => {
+                let pixels = match PaperId::from_u32(paper_id) {
+                    Some(id) => render_paper_thumbnail(id, self.doc.custom_paper.as_ref(), size_px)
+                        .into_iter()
+                        .map(|c| c as i32)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                let _ = reply.send(pixels);
+            }
+            EngineCmd::RenderPaperPreview {
+                width_px,
+                height_px,
+                reply,
+            } => {
+                let pixels = self.paper_preview(width_px, height_px);
+                let _ = reply.send(pixels);
+            }
             EngineCmd::AutosaveFinished(result) => match result {
                 Ok(()) => {
                     self.saved_seq += 1;
@@ -1948,7 +2234,7 @@ fn init_logging() {
 fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, config: EngineConfig) {
     init_logging();
     let EngineConfig {
-        doc,
+        mut doc,
         project_path,
         project_name,
         created_at_ms,
@@ -1967,6 +2253,10 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
     );
 
     let storage_dir = storage_dir.map(PathBuf::from);
+    if doc.custom_paper.is_none() {
+        doc.custom_paper = storage_dir.as_deref().and_then(load_custom_paper_cache);
+    }
+    doc.paper.sanitize();
     let (saver_tx, saver_rx) = unbounded::<SaverMsg>();
     let saver_cmd_tx = cmd_tx.clone();
     let saver_join = thread::Builder::new()
@@ -1990,6 +2280,7 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         .ok();
 
     let brushes = load_brush_registry(storage_dir.as_deref());
+    doc.brush_grain = brushes.grain(brushes.selected());
     let stylus = storage_dir
         .as_deref()
         .map(load_stylus_settings)
@@ -2037,6 +2328,8 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         hover_orientation_rad: 0.0,
         predicted: PredictedOverlay::default(),
         eraser_tip_override: None,
+        preview_key: None,
+        preview_pixels: Vec::new(),
     };
 
     'outer: loop {

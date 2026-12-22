@@ -1,5 +1,6 @@
 use crate::document::Document;
 use crate::layer::argb_to_rgba;
+use crate::paper::texture_for;
 use crate::stylus::{HoverCursor, PredictedOverlay};
 use crate::tile::{TileCoord, TILE_SIZE, TILE_SIZE_I32};
 use crate::viewport::Viewport;
@@ -7,6 +8,7 @@ use glow::HasContext;
 use khronos_egl as egl;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::sync::Arc;
 
 type Egl = egl::DynamicInstance<egl::EGL1_5>;
 
@@ -219,12 +221,68 @@ void main() {
 }
 "#;
 
+// v0.6 FR-603: world-space canvas UV mapping shared by the background paper
+// relief shader and the predicted-dab grain shader. R = Mat2::from_angle(-angle)
+const PAPER_VS: &str = r#"#version 300 es
+layout(location = 0) in vec2 aUnit;
+uniform mat4 uMvp;
+uniform vec4 uRect;
+out vec2 vCanvas;
+void main() {
+    vec2 canvasPos = uRect.xy + aUnit * uRect.zw;
+    vCanvas = canvasPos;
+    gl_Position = uMvp * vec4(canvasPos, 0.0, 1.0);
+}
+"#;
+
+// v0.6 FR-603 PaperReliefShader: micro-relief normal difference (~3%) of the
+// background paper layer using the 512x512 GL_R8 height map.
+const PAPER_RELIEF_FS: &str = r#"#version 300 es
+precision highp float;
+in vec2 vCanvas;
+uniform highp sampler2D uPaper;
+uniform vec4 uColor;
+uniform float uScale;
+uniform float uAngleDeg;
+uniform float uInvert;
+uniform float uContrast;
+uniform float uBrightness;
+uniform float uShowRelief;
+out vec4 outColor;
+
+vec2 canvas_to_paper_uv(vec2 p) {
+    float ang = radians(-uAngleDeg);
+    float c = cos(ang);
+    float s = sin(ang);
+    vec2 r = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+    return r / (512.0 * clamp(uScale, 0.25, 4.0));
+}
+
+float paper_height(vec2 p) {
+    float h = texture(uPaper, canvas_to_paper_uv(p)).r;
+    h = mix(h, 1.0 - h, clamp(uInvert, 0.0, 1.0));
+    return clamp((h - 0.5) * uContrast + 0.5 + uBrightness, 0.0, 1.0);
+}
+
+void main() {
+    float h = paper_height(vCanvas);
+    float shade = 1.0;
+    if (uShowRelief > 0.5) {
+        float hx = paper_height(vCanvas + vec2(1.0, 0.0));
+        float hy = paper_height(vCanvas + vec2(0.0, 1.0));
+        shade = clamp(1.0 + 0.03 * ((h - hx) + (h - hy)), 0.85, 1.15);
+    }
+    outColor = vec4(uColor.rgb * uColor.a * shade, uColor.a);
+}
+"#;
+
 const PRED_VS: &str = r#"#version 300 es
 layout(location = 0) in vec2 aUnit;
 uniform mat4 uMvp;
 uniform vec4 uDab;
 uniform float uAngle;
 out vec2 vLocal;
+out vec2 vCanvas;
 void main() {
     vec2 local = aUnit * 2.0 - 1.0;
     vLocal = local;
@@ -232,17 +290,43 @@ void main() {
     float s = sin(uAngle);
     vec2 axis = vec2(local.x * uDab.z, local.y * uDab.w);
     vec2 canvasPos = uDab.xy + vec2(axis.x * c - axis.y * s, axis.x * s + axis.y * c);
+    vCanvas = canvasPos;
     gl_Position = uMvp * vec4(canvasPos, 0.0, 1.0);
 }
 "#;
 
+// v0.6 PaperGrainBrush.frag equivalent: physical ink threshold matching the
+// CPU dab rasterizer on the predicted-stroke overlay:
+//   threshold = 1 - effectiveInk
+//   mask = smoothstep(threshold - 0.15, threshold + 0.15, h)
+//   finalAlpha = dabAlpha * mask
 const PRED_FS: &str = r#"#version 300 es
 precision highp float;
 in vec2 vLocal;
+in vec2 vCanvas;
 uniform vec4 uColor;
 uniform float uHardness;
 uniform float uOpacity;
+uniform highp sampler2D uPaper;
+uniform float uPaperScale;
+uniform float uPaperAngleDeg;
+uniform float uPaperInvert;
+uniform float uPaperContrast;
+uniform float uPaperBrightness;
+uniform float uGrainEnabled;
+uniform float uGrainPenetration;
+uniform float uGrainPressureWeight;
+uniform float uDabPressure;
 out vec4 outColor;
+
+vec2 canvas_to_paper_uv(vec2 p) {
+    float ang = radians(-uPaperAngleDeg);
+    float c = cos(ang);
+    float s = sin(ang);
+    vec2 r = vec2(p.x * c - p.y * s, p.x * s + p.y * c);
+    return r / (512.0 * clamp(uPaperScale, 0.25, 4.0));
+}
+
 void main() {
     float d = length(vLocal);
     if (d > 1.0) discard;
@@ -250,6 +334,17 @@ void main() {
     float inner = min(hard * 0.98, 0.98);
     float a = 1.0 - smoothstep(inner, 1.0, d);
     float alpha = a * uColor.a * uOpacity;
+    if (uGrainEnabled > 0.5) {
+        float h = texture(uPaper, canvas_to_paper_uv(vCanvas)).r;
+        h = mix(h, 1.0 - h, clamp(uPaperInvert, 0.0, 1.0));
+        h = clamp((h - 0.5) * uPaperContrast + 0.5 + uPaperBrightness, 0.0, 1.0);
+        float p = clamp(uDabPressure, 0.0, 1.0);
+        float effective = clamp(
+            uGrainPenetration * mix(1.0, p, uGrainPressureWeight), 0.02, 1.0);
+        float threshold = 1.0 - effective;
+        float grainMask = smoothstep(threshold - 0.15, threshold + 0.15, h);
+        alpha *= grainMask;
+    }
     if (alpha <= 0.001) discard;
     outColor = vec4(uColor.rgb * alpha, alpha);
 }
@@ -366,6 +461,10 @@ pub struct Renderer {
     blend_prog: glow::Program,
     hover_prog: glow::Program,
     pred_prog: glow::Program,
+    paper_prog: glow::Program,
+    /// v0.6 FR-601 active paper 512x512 GL_R8 height map (256 KiB VRAM).
+    paper_tex: Option<glow::Texture>,
+    paper_key: Option<(u32, usize)>,
     /// Offscreen composite ping-pong targets (A/B, Stage 2). All scene
     /// drawing goes into one of them so the eyedropper can glReadPixels exact
     /// on-screen colours and blend modes can read/modify the destination.
@@ -458,6 +557,7 @@ impl Renderer {
                 glow::Program,
                 glow::Program,
                 glow::Program,
+                glow::Program,
                 glow::VertexArray,
                 glow::Buffer,
             ),
@@ -470,6 +570,7 @@ impl Renderer {
             let blend_prog = compile_program(&gl, BLIT_VS, BLEND_FS)?;
             let hover_prog = compile_program(&gl, HOVER_VS, HOVER_FS)?;
             let pred_prog = compile_program(&gl, PRED_VS, PRED_FS)?;
+            let paper_prog = compile_program(&gl, PAPER_VS, PAPER_RELIEF_FS)?;
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
             gl.bind_vertex_array(Some(vao));
@@ -493,6 +594,7 @@ impl Renderer {
                 blend_prog,
                 hover_prog,
                 pred_prog,
+                paper_prog,
                 vao,
                 vbo,
             ))
@@ -507,6 +609,7 @@ impl Renderer {
                 blend_prog,
                 hover_prog,
                 pred_prog,
+                paper_prog,
                 vao,
                 vbo,
             )) => Ok(Self {
@@ -523,6 +626,9 @@ impl Renderer {
                 blend_prog,
                 hover_prog,
                 pred_prog,
+                paper_prog,
+                paper_tex: None,
+                paper_key: None,
                 fbo: None,
                 fbo_b: None,
                 layer_fbo: None,
@@ -576,6 +682,63 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// v0.6 FR-601: lazily uploads the active paper height map as a
+    /// 512x512 single-channel GL_R8 texture (exactly 256 KiB VRAM) with
+    /// GL_REPEAT wrapping so UV sampling is continuous across tile seams.
+    fn ensure_paper_texture(&mut self, doc: &Document) -> Option<glow::Texture> {
+        let tex_arc = texture_for(doc.paper.active_paper, doc.custom_paper.as_ref())?;
+        let key = (
+            doc.paper.active_paper.as_u32(),
+            Arc::as_ptr(&tex_arc) as usize,
+        );
+        if self.paper_key == Some(key) {
+            if let Some(tex) = self.paper_tex {
+                return Some(tex);
+            }
+        }
+        unsafe {
+            let gl = &self.gl;
+            let tex = match self.paper_tex {
+                Some(t) => t,
+                None => match gl.create_texture() {
+                    Ok(t) => {
+                        self.paper_tex = Some(t);
+                        t
+                    }
+                    Err(_) => return None,
+                },
+            };
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::R8 as i32,
+                512,
+                512,
+                0,
+                glow::RED,
+                glow::UNSIGNED_BYTE,
+                Some(&tex_arc.pixels),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        self.paper_key = Some(key);
+        self.paper_tex
     }
 
     /// (Re)creates the offscreen ping-pong + layer targets at surface size.
@@ -703,6 +866,10 @@ impl Renderer {
             Some((f, t, _, _)) => (f, t),
             None => return Ok(()),
         };
+        let paper_tex = self.ensure_paper_texture(doc);
+        let paper_cfg = doc.paper.sanitized();
+        let paper_grain = doc.brush_grain.sanitized();
+        let paper_grain_on = paper_grain.grain_enabled && paper_tex.is_some();
         let sw = self.surface_w;
         let sh = self.surface_h;
         let gl = &self.gl;
@@ -735,6 +902,16 @@ impl Renderer {
                 let loc_p_color = gl.get_uniform_location(self.pred_prog, "uColor");
                 let loc_p_hard = gl.get_uniform_location(self.pred_prog, "uHardness");
                 let loc_p_op = gl.get_uniform_location(self.pred_prog, "uOpacity");
+                let loc_p_paper = gl.get_uniform_location(self.pred_prog, "uPaper");
+                let loc_p_scale = gl.get_uniform_location(self.pred_prog, "uPaperScale");
+                let loc_p_pangle = gl.get_uniform_location(self.pred_prog, "uPaperAngleDeg");
+                let loc_p_pinvert = gl.get_uniform_location(self.pred_prog, "uPaperInvert");
+                let loc_p_pcontrast = gl.get_uniform_location(self.pred_prog, "uPaperContrast");
+                let loc_p_pbright = gl.get_uniform_location(self.pred_prog, "uPaperBrightness");
+                let loc_p_genabled = gl.get_uniform_location(self.pred_prog, "uGrainEnabled");
+                let loc_p_gpen = gl.get_uniform_location(self.pred_prog, "uGrainPenetration");
+                let loc_p_gweight = gl.get_uniform_location(self.pred_prog, "uGrainPressureWeight");
+                let loc_p_dabp = gl.get_uniform_location(self.pred_prog, "uDabPressure");
                 let [pr, pg, pb, pa] = argb_to_rgba(predicted.color_argb);
                 gl.uniform_4_f32(
                     loc_p_color.as_ref(),
@@ -743,6 +920,26 @@ impl Renderer {
                     pb as f32 / 255.0,
                     pa as f32 / 255.0,
                 );
+                gl.uniform_1_i32(loc_p_paper.as_ref(), 1);
+                gl.uniform_1_f32(loc_p_scale.as_ref(), paper_cfg.scale);
+                gl.uniform_1_f32(loc_p_pangle.as_ref(), paper_cfg.angle_deg);
+                gl.uniform_1_f32(
+                    loc_p_pinvert.as_ref(),
+                    if paper_cfg.invert { 1.0 } else { 0.0 },
+                );
+                gl.uniform_1_f32(loc_p_pcontrast.as_ref(), paper_cfg.contrast);
+                gl.uniform_1_f32(loc_p_pbright.as_ref(), paper_cfg.brightness);
+                gl.uniform_1_f32(
+                    loc_p_genabled.as_ref(),
+                    if paper_grain_on { 1.0 } else { 0.0 },
+                );
+                gl.uniform_1_f32(loc_p_gpen.as_ref(), paper_grain.grain_penetration);
+                gl.uniform_1_f32(loc_p_gweight.as_ref(), paper_grain.pressure_to_grain);
+                if let Some(pt) = paper_tex {
+                    gl.active_texture(glow::TEXTURE1);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(pt));
+                    gl.active_texture(glow::TEXTURE0);
+                }
                 for dab in &predicted.dabs {
                     let major = dab.radius.max(0.1);
                     let minor = (major * dab.aspect.clamp(0.05, 1.0)).max(0.05);
@@ -750,8 +947,11 @@ impl Renderer {
                     gl.uniform_1_f32(loc_p_angle.as_ref(), dab.angle_rad);
                     gl.uniform_1_f32(loc_p_hard.as_ref(), dab.hardness);
                     gl.uniform_1_f32(loc_p_op.as_ref(), dab.opacity);
+                    gl.uniform_1_f32(loc_p_dabp.as_ref(), dab.pressure);
                     gl.draw_arrays(glow::TRIANGLES, 0, 6);
                 }
+                gl.bind_texture(glow::TEXTURE_2D, None);
+                gl.active_texture(glow::TEXTURE0);
                 gl.disable(glow::BLEND);
             }
 
@@ -793,21 +993,75 @@ impl Renderer {
             if let Some(bg) = doc.layers.iter().find(|l| l.is_background) {
                 if bg.is_visible && bg.opacity > 0.0 {
                     let [r, g, b, a] = argb_to_rgba(bg.solid_color);
-                    gl.uniform_4_f32(
-                        loc_c_rect.as_ref(),
-                        0.0,
-                        0.0,
-                        canvas_w as f32,
-                        canvas_h as f32,
-                    );
-                    gl.uniform_4_f32(
-                        loc_c_color.as_ref(),
-                        r as f32 / 255.0,
-                        g as f32 / 255.0,
-                        b as f32 / 255.0,
-                        (a as f32 / 255.0) * bg.opacity,
-                    );
-                    gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    let bg_alpha = (a as f32 / 255.0) * bg.opacity;
+                    if let Some(pt) = paper_tex {
+                        // v0.6 FR-603 PaperReliefShader background paper layer.
+                        gl.use_program(Some(self.paper_prog));
+                        let loc_pp_mvp = gl.get_uniform_location(self.paper_prog, "uMvp");
+                        let loc_pp_rect = gl.get_uniform_location(self.paper_prog, "uRect");
+                        let loc_pp_color = gl.get_uniform_location(self.paper_prog, "uColor");
+                        let loc_pp_paper = gl.get_uniform_location(self.paper_prog, "uPaper");
+                        let loc_pp_scale = gl.get_uniform_location(self.paper_prog, "uScale");
+                        let loc_pp_angle = gl.get_uniform_location(self.paper_prog, "uAngleDeg");
+                        let loc_pp_invert = gl.get_uniform_location(self.paper_prog, "uInvert");
+                        let loc_pp_contrast =
+                            gl.get_uniform_location(self.paper_prog, "uContrast");
+                        let loc_pp_bright =
+                            gl.get_uniform_location(self.paper_prog, "uBrightness");
+                        let loc_pp_relief =
+                            gl.get_uniform_location(self.paper_prog, "uShowRelief");
+                        gl.uniform_matrix_4_f32_slice(loc_pp_mvp.as_ref(), false, &mvp);
+                        gl.uniform_4_f32(
+                            loc_pp_rect.as_ref(),
+                            0.0,
+                            0.0,
+                            canvas_w as f32,
+                            canvas_h as f32,
+                        );
+                        gl.uniform_4_f32(
+                            loc_pp_color.as_ref(),
+                            r as f32 / 255.0,
+                            g as f32 / 255.0,
+                            b as f32 / 255.0,
+                            bg_alpha,
+                        );
+                        gl.uniform_1_i32(loc_pp_paper.as_ref(), 1);
+                        gl.uniform_1_f32(loc_pp_scale.as_ref(), paper_cfg.scale);
+                        gl.uniform_1_f32(loc_pp_angle.as_ref(), paper_cfg.angle_deg);
+                        gl.uniform_1_f32(
+                            loc_pp_invert.as_ref(),
+                            if paper_cfg.invert { 1.0 } else { 0.0 },
+                        );
+                        gl.uniform_1_f32(loc_pp_contrast.as_ref(), paper_cfg.contrast);
+                        gl.uniform_1_f32(loc_pp_bright.as_ref(), paper_cfg.brightness);
+                        gl.uniform_1_f32(
+                            loc_pp_relief.as_ref(),
+                            if paper_cfg.show_paper_relief { 1.0 } else { 0.0 },
+                        );
+                        gl.active_texture(glow::TEXTURE1);
+                        gl.bind_texture(glow::TEXTURE_2D, Some(pt));
+                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                        gl.bind_texture(glow::TEXTURE_2D, None);
+                        gl.active_texture(glow::TEXTURE0);
+                        gl.use_program(Some(self.color_prog));
+                    } else {
+                        gl.use_program(Some(self.color_prog));
+                        gl.uniform_4_f32(
+                            loc_c_rect.as_ref(),
+                            0.0,
+                            0.0,
+                            canvas_w as f32,
+                            canvas_h as f32,
+                        );
+                        gl.uniform_4_f32(
+                            loc_c_color.as_ref(),
+                            r as f32 / 255.0,
+                            g as f32 / 255.0,
+                            b as f32 / 255.0,
+                            bg_alpha,
+                        );
+                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                    }
                 }
             }
 
@@ -1017,6 +1271,10 @@ impl Drop for Renderer {
                     gl.delete_texture(tex);
                 }
             }
+            if let Some(tex) = self.paper_tex.take() {
+                gl.delete_texture(tex);
+            }
+            gl.delete_program(self.paper_prog);
             gl.delete_program(self.hover_prog);
             gl.delete_program(self.pred_prog);
             gl.delete_program(self.blend_prog);

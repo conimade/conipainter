@@ -79,7 +79,26 @@ data class UiState(
     val sideButtonAction: Int = 0,
     val hoverCursorEnabled: Boolean = true,
     val predictedActive: Boolean = false,
+    // v0.6 paper grain system
+    val activePaper: Int = 2,
+    val paperScale: Float = 1f,
+    val paperContrast: Float = 1f,
+    val paperBrightness: Float = 0f,
+    val paperAngleDeg: Float = 0f,
+    val paperInvert: Boolean = false,
+    val showPaperRelief: Boolean = true,
+    val customPaperAvailable: Boolean = false,
+    val papers: List<PaperInfoUi> = emptyList(),
+    val grainEnabled: Boolean = false,
+    val grainPenetration: Float = 0.55f,
+    val grainPressureWeight: Float = 0.6f,
     val loaded: Boolean = false
+)
+
+data class PaperInfoUi(
+    val id: Int,
+    val name: String,
+    val builtin: Boolean
 )
 
 /**
@@ -92,6 +111,10 @@ class EngineController {
         private set
 
     private var adjustingLayerId: Int? = null
+
+    /** Bumped after a custom paper import so previews/thumbnails refresh. */
+    var paperImportEpoch by mutableStateOf(0)
+        private set
 
     fun refresh() {
         val json = try {
@@ -152,6 +175,20 @@ class EngineController {
             val m = messagesJson.optJSONObject(i) ?: continue
             messages.add(UiMessage(m.optLong("seq"), m.optString("text")))
         }
+        val paperObj = o.optJSONObject("paper")
+        val papersJson = paperObj?.optJSONArray("papers") ?: JSONArray()
+        val papers = ArrayList<PaperInfoUi>(papersJson.length())
+        for (i in 0 until papersJson.length()) {
+            val p = papersJson.optJSONObject(i) ?: continue
+            papers.add(
+                PaperInfoUi(
+                    id = p.optInt("id"),
+                    name = p.optString("name"),
+                    builtin = p.optBoolean("builtin", true)
+                )
+            )
+        }
+        val grainObj = o.optJSONObject("brushGrain")
         return UiState(
             canvasWidth = o.optInt("canvasWidth", 2048),
             canvasHeight = o.optInt("canvasHeight", 2048),
@@ -197,6 +234,18 @@ class EngineController {
             sideButtonAction = o.optInt("sideButtonAction", 0),
             hoverCursorEnabled = o.optBoolean("hoverCursorEnabled", true),
             predictedActive = o.optBoolean("predictedActive", false),
+            activePaper = paperObj?.optInt("activePaper", 2) ?: 2,
+            paperScale = (paperObj?.optDouble("scale", 1.0) ?: 1.0).toFloat(),
+            paperContrast = (paperObj?.optDouble("contrast", 1.0) ?: 1.0).toFloat(),
+            paperBrightness = (paperObj?.optDouble("brightness", 0.0) ?: 0.0).toFloat(),
+            paperAngleDeg = (paperObj?.optDouble("angleDeg", 0.0) ?: 0.0).toFloat(),
+            paperInvert = paperObj?.optBoolean("invert", false) ?: false,
+            showPaperRelief = paperObj?.optBoolean("showPaperRelief", true) ?: true,
+            customPaperAvailable = paperObj?.optBoolean("customAvailable", false) ?: false,
+            papers = papers,
+            grainEnabled = grainObj?.optBoolean("enabled", false) ?: false,
+            grainPenetration = (grainObj?.optDouble("penetration", 0.55) ?: 0.55).toFloat(),
+            grainPressureWeight = (grainObj?.optDouble("pressureWeight", 0.6) ?: 0.6).toFloat(),
             loaded = true
         )
     }
@@ -541,6 +590,100 @@ class EngineController {
         } catch (_: Throwable) {
         }
         refresh()
+    }
+
+    // ------------------------------------------------------------ v0.6 paper grain system
+
+    fun setActivePaper(paperId: Int) {
+        try {
+            ConiPainterJNI.nativeSetActivePaper(paperId)
+        } catch (_: Throwable) {
+        }
+        refresh()
+    }
+
+    /** Live slider/toggle update: no snapshot round-trip so drags stay 60 fps. */
+    fun updatePaperParamsLive(
+        scale: Float,
+        contrast: Float,
+        brightness: Float,
+        angleDeg: Float,
+        invert: Boolean,
+        showRelief: Boolean
+    ) {
+        try {
+            ConiPainterJNI.nativeUpdatePaperParams(
+                scale.coerceIn(0.25f, 4f),
+                contrast.coerceIn(0.1f, 2f),
+                brightness.coerceIn(-0.5f, 0.5f),
+                ((angleDeg % 360f) + 360f) % 360f,
+                invert,
+                showRelief
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun updatePaperParams(
+        scale: Float,
+        contrast: Float,
+        brightness: Float,
+        angleDeg: Float,
+        invert: Boolean,
+        showRelief: Boolean
+    ) {
+        updatePaperParamsLive(scale, contrast, brightness, angleDeg, invert, showRelief)
+        refresh()
+    }
+
+    fun setBrushGrainParamsLive(enabled: Boolean, penetration: Float, pressureWeight: Float) {
+        try {
+            ConiPainterJNI.nativeSetBrushGrainParams(
+                enabled,
+                penetration.coerceIn(0f, 1f),
+                pressureWeight.coerceIn(0f, 1f)
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun setBrushGrainParams(enabled: Boolean, penetration: Float, pressureWeight: Float) {
+        setBrushGrainParamsLive(enabled, penetration, pressureWeight)
+        refresh()
+    }
+
+    /** Synchronous native import; call from Dispatchers.IO. */
+    fun importCustomPaper(imagePath: String): Boolean = try {
+        ConiPainterJNI.nativeImportCustomPaper(imagePath)
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Call on the main thread after importCustomPaper returns. */
+    fun onCustomPaperImported(ok: Boolean) {
+        if (ok) paperImportEpoch++
+        refresh()
+    }
+
+    private val builtinPaperThumbs = HashMap<Pair<Int, Int>, IntArray>()
+
+    fun renderPaperThumbnail(paperId: Int, sizePx: Int): IntArray? {
+        if (paperId != 100) {
+            builtinPaperThumbs[paperId to sizePx]?.let { return it }
+        }
+        val arr = try {
+            ConiPainterJNI.nativeRenderPaperThumbnail(paperId, sizePx)
+        } catch (_: Throwable) {
+            null
+        } ?: return null
+        if (paperId != 100) builtinPaperThumbs[paperId to sizePx] = arr
+        return arr
+    }
+
+    fun renderPaperPreview(widthPx: Int, heightPx: Int): IntArray? = try {
+        ConiPainterJNI.nativeRenderPaperPreview(widthPx, heightPx)
+    } catch (_: Throwable) {
+        null
     }
 
     // ------------------------------------------------------------ viewport

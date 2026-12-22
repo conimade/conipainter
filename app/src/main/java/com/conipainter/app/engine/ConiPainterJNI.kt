@@ -133,4 +133,35 @@ object ConiPainterJNI {
         sideButtonAction: Int,
         hoverCursorEnabled: Boolean
     )
+
+    // ---------------------------------------------------------- v0.6 paper grain system
+
+    /** FR-601/FR-602: one-tap paper switch (0..14 built-in, 100 custom). */
+    @JvmStatic external fun nativeSetActivePaper(paperId: Int)
+
+    /** FR-602: live paper scale / contrast / brightness / rotation / invert / relief. */
+    @JvmStatic external fun nativeUpdatePaperParams(
+        scale: Float,
+        contrast: Float,
+        brightness: Float,
+        angleDeg: Float,
+        invert: Boolean,
+        showRelief: Boolean
+    )
+
+    /** FR-602: per-brush paper grain linkage. */
+    @JvmStatic external fun nativeSetBrushGrainParams(
+        enabled: Boolean,
+        penetration: Float,
+        pressureWeight: Float
+    )
+
+    /** FR-604: import a temporary PNG as a seamless 512x512 custom paper. */
+    @JvmStatic external fun nativeImportCustomPaper(imagePath: String): Boolean
+
+    /** FR-601: grayscale relief thumbnail (sizePx * sizePx straight ARGB). */
+    @JvmStatic external fun nativeRenderPaperThumbnail(paperId: Int, sizePx: Int): IntArray?
+
+    /** FR-602: 120dp live light/medium/heavy pressure macro preview. */
+    @JvmStatic external fun nativeRenderPaperPreview(widthPx: Int, heightPx: Int): IntArray?
 }

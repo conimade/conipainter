@@ -494,7 +494,10 @@ fn blend_mode_and_alpha_lock_roundtrip_v2_and_read_v1() {
     // rename_project rewrites v1 metadata as v2 without losing tiles.
     project_v2::rename_project(&v1_path, "upgraded").unwrap();
     let raw_v2 = std::fs::read(&v1_path).unwrap();
-    assert_eq!(u32::from_le_bytes([raw_v2[8], raw_v2[9], raw_v2[10], raw_v2[11]]), 2);
+    assert_eq!(
+        u32::from_le_bytes([raw_v2[8], raw_v2[9], raw_v2[10], raw_v2[11]]),
+        project_v2::PROJECT_VERSION
+    );
     let (loaded2, meta2) = project_v2::load_document(&v1_path).unwrap();
     assert_eq!(meta2.name, "upgraded");
     assert_eq!(pixel_premul(&loaded2, 1, 20, 20), [0x11, 0x22, 0x33, 0x80]);
@@ -506,7 +509,10 @@ fn blend_mode_and_alpha_lock_roundtrip_v2_and_read_v1() {
     let v2_path = dir.join("v2.coniproj");
     project_v2::save_snapshot(&v2_path, &snap2).unwrap();
     let raw = std::fs::read(&v2_path).unwrap();
-    assert_eq!(u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]), 2);
+    assert_eq!(
+        u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+        project_v2::PROJECT_VERSION
+    );
     let (loaded3, meta3) = project_v2::load_document(&v2_path).unwrap();
     assert_eq!(meta3.layers[1].blend_mode, BlendMode::SoftLight);
     assert!(meta3.layers[1].alpha_locked);

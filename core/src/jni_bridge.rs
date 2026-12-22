@@ -1000,6 +1000,120 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetS
     });
 }
 
+// ---------------------------------------------------------------- v0.6 JNI (paper grain system)
+
+/// FR-601/FR-602: switch the active paper (0..14 built-in, 100 custom).
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetActivePaper(
+    _env: JNIEnv,
+    _this: JObject,
+    paper_id: jint,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetActivePaper(paper_id.max(0) as u32));
+}
+
+/// FR-602: update scale / contrast / brightness / rotation / invert / relief.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeUpdatePaperParams(
+    _env: JNIEnv,
+    _this: JObject,
+    scale: jfloat,
+    contrast: jfloat,
+    brightness: jfloat,
+    angle_deg: jfloat,
+    invert: jboolean,
+    show_relief: jboolean,
+) {
+    let _ = engine::send_cmd(EngineCmd::UpdatePaperParams {
+        scale,
+        contrast,
+        brightness,
+        angle_deg,
+        invert: invert != JNI_FALSE,
+        show_relief: show_relief != JNI_FALSE,
+    });
+}
+
+/// FR-602: per-brush paper grain linkage.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetBrushGrainParams(
+    _env: JNIEnv,
+    _this: JObject,
+    enabled: jboolean,
+    penetration: jfloat,
+    pressure_weight: jfloat,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetBrushGrainParams {
+        enabled: enabled != JNI_FALSE,
+        penetration,
+        pressure_weight,
+    });
+}
+
+/// FR-604: decode/import a photo as a seamless 512x512 custom paper.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeImportCustomPaper(
+    mut env: JNIEnv,
+    _this: JObject,
+    image_path: JString,
+) -> jboolean {
+    let Some(path) = path_from_jstring(&mut env, &image_path) else {
+        return JNI_FALSE;
+    };
+    jbool(
+        engine::send_sync(|reply| EngineCmd::ImportCustomPaper { path, reply })
+            .unwrap_or(false),
+    )
+}
+
+/// FR-601: grayscale relief thumbnail for the paper library grid.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeRenderPaperThumbnail(
+    env: JNIEnv,
+    _this: JObject,
+    paper_id: jint,
+    size_px: jint,
+) -> jintArray {
+    let pixels = engine::send_sync(|reply| EngineCmd::RenderPaperThumbnail {
+        paper_id: paper_id.max(0) as u32,
+        size_px: size_px.clamp(16, 128) as u32,
+        reply,
+    })
+    .unwrap_or_default();
+    int_array_or_null(&env, &pixels)
+}
+
+/// FR-602: 120dp live macro preview (light / medium / heavy pressure).
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeRenderPaperPreview(
+    env: JNIEnv,
+    _this: JObject,
+    width_px: jint,
+    height_px: jint,
+) -> jintArray {
+    let pixels = engine::send_sync(|reply| EngineCmd::RenderPaperPreview {
+        width_px: width_px.clamp(64, 1024) as u32,
+        height_px: height_px.clamp(48, 512) as u32,
+        reply,
+    })
+    .unwrap_or_default();
+    int_array_or_null(&env, &pixels)
+}
+
+fn int_array_or_null(env: &JNIEnv, pixels: &[i32]) -> jintArray {
+    if pixels.is_empty() {
+        return std::ptr::null_mut();
+    }
+    let arr = match env.new_int_array(pixels.len() as i32) {
+        Ok(a) => a,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    if env.set_int_array_region(&arr, 0, pixels).is_err() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
+}
+
 fn jstring_or_null(env: &JNIEnv, value: Option<String>) -> jstring {
     match value {
         Some(text) => match env.new_string(text) {

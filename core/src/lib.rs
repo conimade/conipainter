@@ -17,6 +17,7 @@ pub mod engine;
 pub mod flood_fill;
 pub mod history;
 pub mod layer;
+pub mod paper;
 pub mod project;
 pub mod project_v2;
 pub mod psd;
@@ -42,3 +43,6 @@ mod tests_v04;
 
 #[cfg(test)]
 mod tests_v05;
+
+#[cfg(test)]
+mod tests_v06;

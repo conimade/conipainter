@@ -12,6 +12,7 @@
 
 use crate::document::{composite_layers_rgba, Document};
 use crate::layer::{BlendMode, Layer};
+use crate::paper::{PaperConfig, PaperTexture, PAPER_PIXELS};
 use crate::project;
 use crate::tile::{TileCoord, TileData, TILE_BYTE_SIZE, TILE_SIZE_I32};
 use serde::{Deserialize, Serialize};
@@ -23,14 +24,143 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const PROJECT_MAGIC: &[u8; 8] = b"CONIPROJ";
-/// v0.4 writes format version 2 (adds blend mode + alpha lock). Version 1
-/// files written by v0.2/v0.3 stay readable through the V1 shadow structs.
-pub const PROJECT_VERSION: u32 = 2;
+/// v0.6 writes format version 3 (adds the PaperConfig + embedded custom
+/// paper height-map block after the 32-byte header). Version 1 (v0.2/v0.3)
+/// and version 2 (v0.4/v0.5) files stay fully readable; old projects only
+/// upgrade to v3 when saved/rewritten, and read-only paths never modify them.
+pub const PROJECT_VERSION: u32 = 3;
 pub const MIN_READ_VERSION: u32 = 1;
 pub const HEADER_LEN: usize = 32;
 pub const THUMB_SIZE: u32 = 256;
 pub const THUMB_QUALITY: u8 = 85;
 const MAX_META_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PAPER_META_BYTES: usize = 64 * 1024;
+const MAX_CUSTOM_PAPER_BYTES: usize = 2 * 1024 * 1024;
+
+/// v0.6 header-block payload for PROJECT_VERSION >= 3.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PaperBlockMeta {
+    config: PaperConfig,
+}
+
+fn build_paper_block(
+    paper: &PaperConfig,
+    custom: Option<&PaperTexture>,
+) -> Result<Vec<u8>, String> {
+    let meta = PaperBlockMeta {
+        config: paper.clone().sanitized(),
+    };
+    let meta_bytes = bincode::serialize(&meta).map_err(|e| format!("纸纹元数据序列化失败: {}", e))?;
+    let packed = lz4_flex::compress_prepend_size(&meta_bytes);
+    let mut out = Vec::new();
+    let meta_len = u32::try_from(packed.len()).map_err(|_| "纸纹元数据过大".to_string())?;
+    out.extend_from_slice(&meta_len.to_le_bytes());
+    out.extend_from_slice(&packed);
+    let custom_packed = match custom {
+        Some(tex) => {
+            if tex.pixels.len() != PAPER_PIXELS {
+                return Err("自定义纸纹尺寸非法".to_string());
+            }
+            lz4_flex::compress_prepend_size(&tex.pixels)
+        }
+        None => Vec::new(),
+    };
+    let custom_len =
+        u32::try_from(custom_packed.len()).map_err(|_| "自定义纸纹数据过大".to_string())?;
+    out.extend_from_slice(&custom_len.to_le_bytes());
+    out.extend_from_slice(&custom_packed);
+    Ok(out)
+}
+
+/// Reads the v3 paper block, returning (config, optional custom texture) and
+/// the exact wire bytes so rewrite/duplicate can copy them losslessly.
+fn read_paper_block(file: &mut File) -> Result<(PaperConfig, Option<Arc<PaperTexture>>, Vec<u8>), String> {
+    let mut raw = Vec::new();
+    let mut len_buf = [0u8; 4];
+    file.read_exact(&mut len_buf)
+        .map_err(|e| format!("读取纸纹元数据长度失败: {}", e))?;
+    raw.extend_from_slice(&len_buf);
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_PAPER_META_BYTES {
+        return Err("纸纹元数据长度非法".to_string());
+    }
+    let mut packed = vec![0u8; len];
+    file.read_exact(&mut packed)
+        .map_err(|e| format!("读取纸纹元数据失败: {}", e))?;
+    raw.extend_from_slice(&packed);
+    let meta_raw = lz4_flex::decompress_size_prepended(&packed)
+        .map_err(|e| format!("纸纹元数据解压失败: {}", e))?;
+    let meta: PaperBlockMeta =
+        bincode::deserialize(&meta_raw).map_err(|e| format!("纸纹元数据解析失败: {}", e))?;
+    let config = meta.config.sanitized();
+    file.read_exact(&mut len_buf)
+        .map_err(|e| format!("读取自定义纸纹长度失败: {}", e))?;
+    raw.extend_from_slice(&len_buf);
+    let custom_len = u32::from_le_bytes(len_buf) as usize;
+    if custom_len > MAX_CUSTOM_PAPER_BYTES {
+        return Err("自定义纸纹数据长度非法".to_string());
+    }
+    let custom = if custom_len == 0 {
+        None
+    } else {
+        let mut packed_custom = vec![0u8; custom_len];
+        file.read_exact(&mut packed_custom)
+            .map_err(|e| format!("读取自定义纸纹数据失败: {}", e))?;
+        raw.extend_from_slice(&packed_custom);
+        let pixels = lz4_flex::decompress_size_prepended(&packed_custom)
+            .map_err(|e| format!("自定义纸纹解压失败: {}", e))?;
+        if pixels.len() != PAPER_PIXELS {
+            return Err("自定义纸纹高度图尺寸非法".to_string());
+        }
+        Some(
+            PaperTexture::from_pixels(pixels)
+                .ok_or_else(|| "自定义纸纹数据损坏".to_string())?,
+        )
+    };
+    Ok((config, custom, raw))
+}
+
+/// Skips the v3 paper block without decompressing the custom height map.
+fn skip_paper_block(file: &mut File) -> Result<(), String> {
+    let mut len_buf = [0u8; 4];
+    file.read_exact(&mut len_buf)
+        .map_err(|e| format!("读取纸纹元数据长度失败: {}", e))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_PAPER_META_BYTES {
+        return Err("纸纹元数据长度非法".to_string());
+    }
+    skip_bytes(file, len, "纸纹元数据")?;
+    file.read_exact(&mut len_buf)
+        .map_err(|e| format!("读取自定义纸纹长度失败: {}", e))?;
+    let custom_len = u32::from_le_bytes(len_buf) as usize;
+    if custom_len > MAX_CUSTOM_PAPER_BYTES {
+        return Err("自定义纸纹数据长度非法".to_string());
+    }
+    skip_bytes(file, custom_len, "自定义纸纹数据")?;
+    Ok(())
+}
+
+fn skip_bytes(file: &mut File, mut remaining: usize, what: &str) -> Result<(), String> {
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let take = remaining.min(buf.len());
+        file.read_exact(&mut buf[..take])
+            .map_err(|e| format!("读取{}失败: {}", what, e))?;
+        remaining -= take;
+    }
+    Ok(())
+}
+
+/// Reads the raw paper block bytes for rewrite/duplicate. Files older than v3
+/// have no block and get a lossless default FineSketchPaper block.
+fn read_paper_block_raw(file: &mut File, version: u32) -> Result<Vec<u8>, String> {
+    if version >= 3 {
+        let (_, _, raw) = read_paper_block(file)?;
+        Ok(raw)
+    } else {
+        build_paper_block(&PaperConfig::default(), None)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerMeta {
@@ -171,6 +301,9 @@ impl ProjectMeta {
 pub struct ProjectSnapshot {
     pub meta: ProjectMeta,
     pub layers: Vec<Layer>,
+    /// v0.6 FR-602/FR-604 paper surface state persisted in v3 files.
+    pub paper: PaperConfig,
+    pub custom_paper: Option<Arc<PaperTexture>>,
 }
 
 impl ProjectSnapshot {
@@ -208,6 +341,8 @@ impl ProjectSnapshot {
                 layers,
             },
             layers: doc.layers.clone(),
+            paper: doc.paper.sanitized(),
+            custom_paper: doc.custom_paper.clone(),
         }
     }
 }
@@ -383,6 +518,7 @@ pub fn save_snapshot(path: &Path, snap: &ProjectSnapshot) -> Result<(), String> 
         snap.meta.dpi,
         thumb.len(),
     )?;
+    let paper_block = build_paper_block(&snap.paper, snap.custom_paper.as_deref())?;
     let meta_bytes = bincode::serialize(&snap.meta).map_err(|e| format!("元数据序列化失败: {}", e))?;
     let meta_packed = lz4_flex::compress_prepend_size(&meta_bytes);
     let mut tiles: Vec<(u32, TileCoord, &Arc<TileData>)> = Vec::new();
@@ -399,6 +535,7 @@ pub fn save_snapshot(path: &Path, snap: &ProjectSnapshot) -> Result<(), String> 
 
     atomic_write_stream(path, |out| {
         out.write_all(&header).map_err(|e| e.to_string())?;
+        out.write_all(&paper_block).map_err(|e| e.to_string())?;
         out.write_all(&thumb).map_err(|e| e.to_string())?;
         let meta_len = u32::try_from(meta_packed.len()).map_err(|_| "元数据过大".to_string())?;
         out.write_all(&meta_len.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -488,6 +625,9 @@ fn read_meta(file: &mut File, version: u32) -> Result<ProjectMeta, String> {
 pub fn read_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
     let mut file = File::open(path).map_err(|e| format!("打开工程失败: {}", e))?;
     let header = read_header(&mut file)?;
+    if header.version >= 3 {
+        skip_paper_block(&mut file)?;
+    }
     let mut thumb = vec![0u8; header.thumb_len];
     file.read_exact(&mut thumb)
         .map_err(|e| format!("读取缩略图失败: {}", e))?;
@@ -497,6 +637,9 @@ pub fn read_thumbnail(path: &Path) -> Result<Vec<u8>, String> {
 pub fn read_project_meta(path: &Path) -> Result<ProjectMeta, String> {
     let mut file = File::open(path).map_err(|e| format!("打开工程失败: {}", e))?;
     let header = read_header(&mut file)?;
+    if header.version >= 3 {
+        skip_paper_block(&mut file)?;
+    }
     let mut skip = vec![0u8; header.thumb_len];
     file.read_exact(&mut skip)
         .map_err(|e| format!("读取缩略图失败: {}", e))?;
@@ -506,6 +649,12 @@ pub fn read_project_meta(path: &Path) -> Result<ProjectMeta, String> {
 pub fn load_document(path: &Path) -> Result<(Document, ProjectMeta), String> {
     let mut file = File::open(path).map_err(|e| format!("打开工程失败: {}", e))?;
     let header = read_header(&mut file)?;
+    let (paper_config, custom_paper) = if header.version >= 3 {
+        let (config, custom, _) = read_paper_block(&mut file)?;
+        (config, custom)
+    } else {
+        (PaperConfig::default(), None)
+    };
     let mut thumb = vec![0u8; header.thumb_len];
     file.read_exact(&mut thumb)
         .map_err(|e| format!("读取缩略图失败: {}", e))?;
@@ -599,7 +748,7 @@ pub fn load_document(path: &Path) -> Result<(Document, ProjectMeta), String> {
             .unwrap_or(0)
     };
     let bg_color = layers[0].solid_color;
-    let doc = Document::from_loaded(
+    let mut doc = Document::from_loaded(
         width,
         height,
         header.dpi,
@@ -610,6 +759,7 @@ pub fn load_document(path: &Path) -> Result<(Document, ProjectMeta), String> {
         next_layer_id,
         next_layer_number,
     );
+    doc.set_loaded_paper(paper_config, custom_paper);
     Ok((doc, meta))
 }
 
@@ -621,6 +771,7 @@ where
 {
     let mut file = File::open(path).map_err(|e| format!("打开工程失败: {}", e))?;
     let header = read_header(&mut file)?;
+    let paper_block = read_paper_block_raw(&mut file, header.version)?;
     let mut thumb = vec![0u8; header.thumb_len];
     file.read_exact(&mut thumb)
         .map_err(|e| format!("读取缩略图失败: {}", e))?;
@@ -636,6 +787,7 @@ where
     write_header(&mut head, header.width, header.height, header.dpi, thumb.len())?;
     atomic_write_stream(path, |out| {
         out.write_all(&head).map_err(|e| e.to_string())?;
+        out.write_all(&paper_block).map_err(|e| e.to_string())?;
         out.write_all(&thumb).map_err(|e| e.to_string())?;
         let len = u32::try_from(packed.len()).map_err(|_| "元数据过大".to_string())?;
         out.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -659,6 +811,7 @@ pub fn duplicate_project(src: &Path, dst: &Path, name: &str) -> Result<ProjectMe
     let name: String = name.trim().chars().take(48).collect();
     let mut file = File::open(src).map_err(|e| format!("打开工程失败: {}", e))?;
     let header = read_header(&mut file)?;
+    let paper_block = read_paper_block_raw(&mut file, header.version)?;
     let mut thumb = vec![0u8; header.thumb_len];
     file.read_exact(&mut thumb)
         .map_err(|e| format!("读取缩略图失败: {}", e))?;
@@ -679,6 +832,7 @@ pub fn duplicate_project(src: &Path, dst: &Path, name: &str) -> Result<ProjectMe
     write_header(&mut head, header.width, header.height, header.dpi, thumb.len())?;
     atomic_write_stream(dst, |out| {
         out.write_all(&head).map_err(|e| e.to_string())?;
+        out.write_all(&paper_block).map_err(|e| e.to_string())?;
         out.write_all(&thumb).map_err(|e| e.to_string())?;
         let len = u32::try_from(packed.len()).map_err(|_| "元数据过大".to_string())?;
         out.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
@@ -769,6 +923,54 @@ pub(crate) fn write_v1_for_test(path: &Path, snap: &ProjectSnapshot) -> Result<(
         thumb.len(),
     )?;
     let meta_bytes = bincode::serialize(&meta_v1).map_err(|e| format!("元数据序列化失败: {}", e))?;
+    let meta_packed = lz4_flex::compress_prepend_size(&meta_bytes);
+    let mut tiles: Vec<(u32, TileCoord, &Arc<TileData>)> = Vec::new();
+    for layer in &snap.layers {
+        if layer.is_background {
+            continue;
+        }
+        let mut coords: Vec<&TileCoord> = layer.tiles.keys().collect();
+        coords.sort();
+        for coord in coords {
+            tiles.push((layer.id, *coord, &layer.tiles[coord]));
+        }
+    }
+    atomic_write_stream(path, |out| {
+        out.write_all(&header).map_err(|e| e.to_string())?;
+        out.write_all(&thumb).map_err(|e| e.to_string())?;
+        let meta_len = u32::try_from(meta_packed.len()).map_err(|_| "元数据过大".to_string())?;
+        out.write_all(&meta_len.to_le_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(&meta_packed).map_err(|e| e.to_string())?;
+        let count = u32::try_from(tiles.len()).map_err(|_| "图块数量过大".to_string())?;
+        out.write_all(&count.to_le_bytes()).map_err(|e| e.to_string())?;
+        for (layer_id, coord, arc) in &tiles {
+            let packed = lz4_flex::compress(&arc.pixels);
+            out.write_all(&layer_id.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&coord.x.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&coord.y.to_le_bytes()).map_err(|e| e.to_string())?;
+            let len = u32::try_from(packed.len()).map_err(|_| "图块数据过大".to_string())?;
+            out.write_all(&len.to_le_bytes()).map_err(|e| e.to_string())?;
+            out.write_all(&packed).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })
+}
+
+/// Writes a legacy PROJECT_VERSION 2 file (v0.4/v0.5 layout, no paper block)
+/// for backward compatibility tests. Existing user data is never touched.
+#[cfg(test)]
+pub(crate) fn write_v2_for_test(path: &Path, snap: &ProjectSnapshot) -> Result<(), String> {
+    let thumb = render_thumbnail(snap)?;
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    write_header_version(
+        &mut header,
+        2,
+        snap.meta.width,
+        snap.meta.height,
+        snap.meta.dpi,
+        thumb.len(),
+    )?;
+    let meta_bytes = bincode::serialize(&snap.meta).map_err(|e| format!("元数据序列化失败: {}", e))?;
     let meta_packed = lz4_flex::compress_prepend_size(&meta_bytes);
     let mut tiles: Vec<(u32, TileCoord, &Arc<TileData>)> = Vec::new();
     for layer in &snap.layers {

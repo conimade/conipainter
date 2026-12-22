@@ -6,6 +6,8 @@
 //! additionally keeps a per-preset (size, opacity) pair so switching brushes
 //! never overwrites another brush's settings.
 
+use crate::paper::{default_brush_grain, BrushGrainParams};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum BrushId {
@@ -289,6 +291,18 @@ pub struct BrushRegistryData {
     pub last_brush: u32,
     #[serde(default = "default_eraser_brush")]
     pub last_eraser: u32,
+    /// v0.6 FR-602 per-brush paper grain linkage. Missing in older v0.5
+    /// settings files, in which case built-in defaults are used.
+    #[serde(default = "default_grains")]
+    pub grains: [BrushGrainParams; 8],
+}
+
+fn default_grains() -> [BrushGrainParams; 8] {
+    let mut out = [BrushGrainParams::disabled(); 8];
+    for (i, p) in PRESETS.iter().enumerate() {
+        out[i] = default_brush_grain(p.id);
+    }
+    out
 }
 
 fn default_sizes() -> [f32; 8] {
@@ -323,6 +337,7 @@ impl Default for BrushRegistryData {
             selected_brush: default_last_brush(),
             last_brush: default_last_brush(),
             last_eraser: default_eraser_brush(),
+            grains: default_grains(),
         }
     }
 }
@@ -331,6 +346,7 @@ impl Default for BrushRegistryData {
 pub struct BrushPresetRegistry {
     sizes: [f32; 8],
     opacities: [f32; 8],
+    grains: [BrushGrainParams; 8],
     selected: BrushId,
     last_brush: BrushId,
     last_eraser: BrushId,
@@ -348,6 +364,7 @@ impl BrushPresetRegistry {
         Self {
             sizes: data.sizes,
             opacities: data.opacities,
+            grains: data.grains,
             selected: BrushId::HardRound,
             last_brush: BrushId::HardRound,
             last_eraser: BrushId::HardEraser,
@@ -361,6 +378,7 @@ impl BrushPresetRegistry {
             reg.sizes[i] = if s.is_finite() { s.clamp(1.0, 200.0) } else { preset.default_size };
             let o = data.opacities[i];
             reg.opacities[i] = if o.is_finite() { o.clamp(0.0, 1.0) } else { preset.default_opacity };
+            reg.grains[i] = data.grains[i].sanitized();
         }
         reg.selected = BrushId::from_u32(data.selected_brush).unwrap_or(BrushId::HardRound);
         reg.last_brush = BrushId::from_u32(data.last_brush)
@@ -379,6 +397,7 @@ impl BrushPresetRegistry {
             selected_brush: self.selected.as_u32(),
             last_brush: self.last_brush.as_u32(),
             last_eraser: self.last_eraser.as_u32(),
+            grains: self.grains,
         }
     }
 
@@ -434,11 +453,20 @@ impl BrushPresetRegistry {
         }
     }
 
+    pub fn grain(&self, id: BrushId) -> BrushGrainParams {
+        self.grains[id.index()]
+    }
+
+    pub fn set_grain(&mut self, id: BrushId, params: BrushGrainParams) {
+        self.grains[id.index()] = params.sanitized();
+    }
+
     /// Restores factory defaults for one preset.
     pub fn reset(&mut self, id: BrushId) {
         let preset = id.preset();
         self.sizes[id.index()] = preset.default_size;
         self.opacities[id.index()] = preset.default_opacity;
+        self.grains[id.index()] = default_brush_grain(id);
     }
 
     pub fn reset_all(&mut self) {

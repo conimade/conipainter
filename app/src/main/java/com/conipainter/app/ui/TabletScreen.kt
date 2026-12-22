@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Redo
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Texture
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.DropdownMenu
@@ -113,6 +114,8 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
     var dockedColorY by remember { mutableFloatStateOf((screenH - 390f).coerceAtLeast(0f)) }
     var dockedLayerX by remember { mutableFloatStateOf((screenW - 280f).coerceAtLeast(0f)) }
     var dockedLayerY by remember { mutableFloatStateOf(48f) }
+    var dockedPaperX by remember { mutableFloatStateOf(64f) }
+    var dockedPaperY by remember { mutableFloatStateOf(48f) }
 
     // FR-505: clamp floating panel coordinates inside the visible screen after
     // rotation / resize.
@@ -132,6 +135,13 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
         val maxY = (screenH - PainterUiState.LAYER_FLOAT_H).coerceAtLeast(0f)
         ui.layerFloatX = (ui.layerFloatX + dx).coerceIn(0f, maxX)
         ui.layerFloatY = (ui.layerFloatY + dy).coerceIn(0f, maxY)
+    }
+
+    fun movePaperPanel(dx: Float, dy: Float) {
+        val maxX = (screenW - PainterUiState.PAPER_FLOAT_W).coerceAtLeast(0f)
+        val maxY = (screenH - PainterUiState.PAPER_FLOAT_H).coerceAtLeast(0f)
+        ui.paperFloatX = (ui.paperFloatX + dx).coerceIn(0f, maxX)
+        ui.paperFloatY = (ui.paperFloatY + dy).coerceIn(0f, maxY)
     }
 
     // FR-505: all chrome fades in/out over 180 ms; pure-canvas fullscreen
@@ -177,6 +187,21 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                 ToolRailButton(Icons.Rounded.Colorize, "吸管", ui.eyedropperMode) {
                     ui.brushPanelOpen = false
                     ui.toggleEyedropper()
+                }
+                Spacer(Modifier.height(4.dp))
+                ToolRailButton(
+                    Icons.Rounded.Texture,
+                    "纸纹",
+                    ui.paperPanelOpen && !ui.paperFloating
+                ) {
+                    ui.eyedropperMode = false
+                    ui.paperPanelOpen = !ui.paperPanelOpen
+                    if (ui.paperPanelOpen) {
+                        ui.brushPanelOpen = false
+                        ui.layerPanelOpen = false
+                    } else {
+                        ui.paperFloating = false
+                    }
                 }
                 Spacer(Modifier.height(6.dp))
                 Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
@@ -265,6 +290,54 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                             compact = false,
                             onClose = { ui.brushPanelOpen = false },
                             modifier = Modifier.weight(1f).fillMaxWidth()
+                        )
+                    }
+                }
+            }
+
+            // ------------------------------------------------ v0.6 paper console panel (dockable/floating)
+            AnimatedVisibility(
+                visible = ui.paperPanelOpen && !ui.paperFloating,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 64.dp, top = contentTop)
+                    .fillMaxHeight(),
+                enter = expandHorizontally(expandFrom = Alignment.Start) + fadeIn(),
+                exit = shrinkHorizontally(shrinkTowards = Alignment.Start) + fadeOut()
+            ) {
+                Surface(
+                    modifier = Modifier.width(PainterUiState.PAPER_FLOAT_W.dp).fillMaxHeight(),
+                    color = CpColors.Panel,
+                    border = BorderStroke(1.dp, CpColors.Stroke),
+                    shadowElevation = 14.dp
+                ) {
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            .blockCanvasTouches()
+                            .navigationBarsPadding()
+                            .onGloballyPositioned { coords ->
+                                val pos = coords.positionInRoot()
+                                dockedPaperX = pos.x / density.density
+                                dockedPaperY = pos.y / density.density
+                            }
+                    ) {
+                        PaperConsolePanel(
+                            controller = controller,
+                            state = state,
+                            compact = false,
+                            onClose = {
+                                ui.paperPanelOpen = false
+                                ui.paperFloating = false
+                            },
+                            onDragStart = { ui.detachPaperPanel(dockedPaperX, dockedPaperY) },
+                            onDrag = { dx, dy -> movePaperPanel(dx, dy) },
+                            onDragEnd = {
+                                if (!ui.snapPaperPanelIfNearEdge(screenW)) {
+                                    ui.clampFloatingPanels(screenW, screenH)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }
@@ -370,6 +443,24 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.widthIn(max = if (screenW >= 880f) 190.dp else 130.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    val activePaperName = state.papers
+                        .firstOrNull { it.id == state.activePaper }?.name ?: "细纹素描纸"
+                    PillButton(
+                        Icons.Rounded.Texture,
+                        if (screenW >= 780f) "纸纹:$activePaperName" else "纸纹",
+                        {
+                            ui.paperPanelOpen = !ui.paperPanelOpen
+                            if (ui.paperPanelOpen) {
+                                ui.brushPanelOpen = false
+                                ui.stylusSettingsOpen = false
+                            } else {
+                                ui.paperFloating = false
+                            }
+                        },
+                        active = ui.paperPanelOpen,
+                        accent = CpColors.Amber
                     )
                     Spacer(Modifier.weight(1f))
                     if (ui.stylusActive) {
@@ -526,6 +617,45 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                             colorArgb = state.colorArgb,
                             recentColors = recentColors,
                             onColorChange = { controller.setColor(it) }
+                        )
+                    }
+                }
+            }
+
+            // ------------------------------------------------ v0.6 detached floating paper console
+            if (ui.paperFloating && ui.paperPanelOpen) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopStart)
+                        .offset(x = ui.paperFloatX.dp, y = ui.paperFloatY.dp)
+                        .width(PainterUiState.PAPER_FLOAT_W.dp)
+                        .height(PainterUiState.PAPER_FLOAT_H.dp)
+                        .alpha(0.93f)
+                        .blockCanvasTouches()
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color(0xE615181F),
+                        border = BorderStroke(1.dp, Color(0x55FFFFFF)),
+                        shadowElevation = 18.dp
+                    ) {
+                        PaperConsolePanel(
+                            controller = controller,
+                            state = state,
+                            compact = false,
+                            onClose = {
+                                ui.paperFloating = false
+                                ui.paperPanelOpen = false
+                            },
+                            onDragStart = {},
+                            onDrag = { dx, dy -> movePaperPanel(dx, dy) },
+                            onDragEnd = {
+                                if (!ui.snapPaperPanelIfNearEdge(screenW)) {
+                                    ui.clampFloatingPanels(screenW, screenH)
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
                         )
                     }
                 }

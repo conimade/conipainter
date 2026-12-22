@@ -8,6 +8,9 @@ use crate::history::{
     FloodUndoStep, History, HistoryOp, TileSnapshot, UndoStep, MAX_UNDO_STEPS, TRIM_UNDO_STEPS,
 };
 use crate::layer::{argb_to_rgba, BlendMode, Layer};
+use crate::paper::{
+    default_brush_grain, texture_for, BrushGrainParams, PaperConfig, PaperStroke, PaperTexture,
+};
 use crate::stylus::tilt_mapping;
 use crate::tile::{TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
 use std::collections::{HashMap, HashSet};
@@ -50,6 +53,27 @@ pub struct ActiveStroke {
     pub before: HashMap<TileCoord, Option<Arc<TileData>>>,
     pub mask: HashMap<TileCoord, Vec<u8>>,
     pub touched_order: Vec<TileCoord>,
+    /// v0.6 FR-603 paper snapshot captured when the stroke starts. Historical
+    /// strokes are already rasterized pixels and never re-sampled, so changing
+    /// the paper later only affects subsequent strokes.
+    pub paper: Option<PaperStroke>,
+}
+
+impl ActiveStroke {
+    /// Builds the per-stroke paper grain snapshot (None for erasers or when
+    /// the selected brush has paper grain disabled).
+    fn paper_for_stroke(
+        preset: BrushPreset,
+        config: PaperConfig,
+        custom: Option<&Arc<PaperTexture>>,
+        grain: BrushGrainParams,
+    ) -> Option<PaperStroke> {
+        if preset.is_eraser || !grain.grain_enabled {
+            return None;
+        }
+        texture_for(config.active_paper, custom)
+            .map(|tex| PaperStroke::new(tex, config, grain))
+    }
 }
 
 pub struct Document {
@@ -60,6 +84,12 @@ pub struct Document {
     /// Per-canvas stroke stabilizer strength (0.0 ~ 1.0), persisted with the
     /// project file (FR-205 "按画布独立记忆").
     pub stabilizer_level: f32,
+    /// v0.6 FR-602 paper surface configuration (persisted in .coniproj v3).
+    pub paper: PaperConfig,
+    /// v0.6 FR-604 imported custom 512x512 height map (if any).
+    pub custom_paper: Option<Arc<PaperTexture>>,
+    /// v0.6 FR-602 paper grain parameters of the currently selected brush.
+    pub brush_grain: BrushGrainParams,
     /// Bottom -> top. Index 0 is always the locked paper background layer.
     pub layers: Vec<Layer>,
     pub active_layer_id: u32,
@@ -87,6 +117,9 @@ impl Document {
             dpi,
             bg_color,
             stabilizer_level: 0.0,
+            paper: PaperConfig::default(),
+            custom_paper: None,
+            brush_grain: default_brush_grain(BrushId::HardRound),
             layers: vec![background, first],
             active_layer_id,
             next_layer_id: FIRST_PAINT_LAYER_ID + 1,
@@ -117,6 +150,9 @@ impl Document {
             } else {
                 0.0
             },
+            paper: PaperConfig::default(),
+            custom_paper: None,
+            brush_grain: default_brush_grain(BrushId::HardRound),
             layers,
             active_layer_id,
             next_layer_id,
@@ -124,6 +160,20 @@ impl Document {
             history: History::new(MAX_UNDO_STEPS),
             stroke: None,
         }
+    }
+
+    /// Installs persisted v0.6 paper state after loading a project.
+    pub fn set_loaded_paper(
+        &mut self,
+        mut paper: PaperConfig,
+        custom_paper: Option<Arc<PaperTexture>>,
+    ) {
+        paper.sanitize();
+        if paper.active_paper == crate::paper::PaperId::CustomImported && custom_paper.is_none() {
+            paper.active_paper = crate::paper::PaperId::FineSketchPaper;
+        }
+        self.paper = paper;
+        self.custom_paper = custom_paper;
     }
 
     pub fn tile_cols(&self) -> i32 {
@@ -606,6 +656,12 @@ impl Document {
         };
         let (interp, first) =
             StrokeInterpolator::new_with_preset_tilt(p, base_size, preset, tilt_rad, orientation_rad);
+        let paper = ActiveStroke::paper_for_stroke(
+            preset,
+            self.paper,
+            self.custom_paper.as_ref(),
+            self.brush_grain,
+        );
         let mut stroke = ActiveStroke {
             layer_id,
             tool,
@@ -616,6 +672,7 @@ impl Document {
             before: HashMap::new(),
             mask: HashMap::new(),
             touched_order: Vec::new(),
+            paper,
         };
         let touched = stamp_dab(
             &mut self.layers,
@@ -1606,6 +1663,19 @@ fn stamp_dab(
                         let gate = grain * 0.45;
                         let gated = ((n - gate) / (1.0 - gate)).clamp(0.0, 1.0);
                         coverage *= 0.25 + 0.75 * gated;
+                    }
+                    // v0.6 FR-603: physical paper ink threshold. Light pressure
+                    // only catches peaks (low mask), heavy pressure fills the
+                    // valleys (high mask). Uses the per-stroke paper snapshot.
+                    if !is_eraser {
+                        if let Some(paper) = &stroke.paper {
+                            let mask = paper.grain_mask_at(
+                                px as f32 + 0.5,
+                                py as f32 + 0.5,
+                                dab.pressure,
+                            );
+                            coverage *= mask;
+                        }
                     }
                     if coverage <= 0.001 {
                         continue;

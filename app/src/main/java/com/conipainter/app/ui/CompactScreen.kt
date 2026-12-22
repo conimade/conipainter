@@ -7,6 +7,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraintsScope
 import androidx.compose.foundation.layout.Column
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,9 +32,11 @@ import androidx.compose.material.icons.rounded.FormatColorFill
 import androidx.compose.material.icons.rounded.FormatColorReset
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Redo
+import androidx.compose.material.icons.rounded.Texture
 import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -73,6 +77,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
     val scope = rememberCoroutineScope()
     val drawerHeight = maxHeight * 0.50f
     val brushDrawerHeight = maxHeight * 0.40f
+    val paperDrawerHeight = maxHeight * 0.72f
     var exportMenuOpen by remember { mutableStateOf(false) }
 
     // ------------------------------------------------ top bar (48dp)
@@ -103,7 +108,18 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             )
             BarIconButton(Icons.Rounded.Undo, "撤销", { controller.undo() }, enabled = state.canUndo)
             BarIconButton(Icons.Rounded.Redo, "重做", { controller.redo() }, enabled = state.canRedo)
-            Spacer(Modifier.width(2.dp))
+            CompactPaperTopButton(
+                active = ui.paperPanelOpen,
+                onClick = {
+                    ui.paperPanelOpen = !ui.paperPanelOpen
+                    if (ui.paperPanelOpen) {
+                        ui.brushPanelOpen = false
+                        ui.layerPanelOpen = false
+                        ui.stabilizerPanelOpen = false
+                    }
+                }
+            )
+            Spacer(Modifier.width(3.dp))
             PillButton(
                 Icons.Rounded.AutoFixHigh,
                 "防抖",
@@ -111,14 +127,17 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 active = ui.stabilizerPanelOpen,
                 accent = CpColors.Rose
             )
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(3.dp))
             PillButton(
                 Icons.Rounded.Layers,
                 "图层",
-                { ui.layerPanelOpen = !ui.layerPanelOpen },
+                {
+                    ui.layerPanelOpen = !ui.layerPanelOpen
+                    if (ui.layerPanelOpen) ui.paperPanelOpen = false
+                },
                 active = ui.layerPanelOpen
             )
-            Spacer(Modifier.width(4.dp))
+            Spacer(Modifier.width(2.dp))
             Box {
                 BarIconButton(
                     Icons.Rounded.FileDownload,
@@ -265,6 +284,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 selected = state.tool == 0 && !ui.eyedropperMode,
                 onClick = {
                     ui.eyedropperMode = false
+                    ui.paperPanelOpen = false
                     controller.setTool(0)
                     ui.brushPanelOpen = !ui.brushPanelOpen
                 },
@@ -347,6 +367,37 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
         }
     }
 
+    // ------------------------------------------------ v0.6 paper console bottom drawer
+    AnimatedVisibility(
+        visible = ui.paperPanelOpen,
+        modifier = Modifier.align(Alignment.BottomCenter),
+        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().height(paperDrawerHeight),
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            color = CpColors.Panel,
+            border = BorderStroke(1.dp, CpColors.Stroke),
+            shadowElevation = 18.dp
+        ) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .blockCanvasTouches()
+                    .navigationBarsPadding()
+            ) {
+                PaperConsolePanel(
+                    controller = controller,
+                    state = state,
+                    compact = true,
+                    onClose = { ui.paperPanelOpen = false },
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+
     // ------------------------------------------------ bottom layer drawer (45% height)
     AnimatedVisibility(
         visible = ui.layerPanelOpen,
@@ -401,5 +452,33 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 onColorChange = { controller.setColor(it) }
             )
         }
+    }
+}
+
+@Composable
+private fun CompactPaperTopButton(active: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        Modifier
+            .clip(shape)
+            .background(if (active) CpColors.AccentDim else Color(0x16FFFFFF))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            Icons.Rounded.Texture,
+            contentDescription = "纸纹",
+            tint = if (active) CpColors.Amber else CpColors.TextPrimary,
+            modifier = Modifier.size(15.dp)
+        )
+        Spacer(Modifier.width(3.dp))
+        Text(
+            "纸纹",
+            color = if (active) Color(0xFFCCFBF1) else CpColors.TextPrimary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
     }
 }
