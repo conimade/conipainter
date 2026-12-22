@@ -200,6 +200,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 ui.eyedropperMode || state.tool == 2 -> "吸管"
                 state.tool == 1 -> "橡皮"
                 state.tool == 3 -> "填色"
+                state.tool == 4 -> "混色"
                 else -> "画笔"
             },
             color = CpColors.TextMuted,
@@ -223,18 +224,34 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
         Spacer(Modifier.height(8.dp))
         Box(Modifier.width(20.dp).height(1.dp).background(CpColors.Stroke))
         Spacer(Modifier.height(8.dp))
-        VerticalParamSlider(
-            label = "透明",
-            valueText = "${(opacityShown * 100f).roundToInt()}%",
-            value = opacityShown,
-            range = 0.01f..1f,
-            active = ui.activeSlider == ActiveSlider.Opacity,
-            accent = CpColors.Amber,
-            onDragStart = { ui.beginSlider(ActiveSlider.Opacity) },
-            onValueChange = { ui.dragOpacity(it) },
-            onDragEnd = { ui.endSlider() },
-            modifier = Modifier.width(32.dp).height(172.dp)
-        )
+        if (ui.blenderActive) {
+            val strength = ui.blendStrengthDisplay
+            VerticalParamSlider(
+                label = "力度",
+                valueText = "${(strength * 100f).roundToInt()}%",
+                value = strength,
+                range = 0.01f..1f,
+                active = ui.activeSlider == ActiveSlider.BlendStrength,
+                accent = CpColors.Rose,
+                onDragStart = { ui.beginSlider(ActiveSlider.BlendStrength) },
+                onValueChange = { ui.dragBlendStrength(it) },
+                onDragEnd = { ui.endSlider() },
+                modifier = Modifier.width(32.dp).height(172.dp)
+            )
+        } else {
+            VerticalParamSlider(
+                label = "透明",
+                valueText = "${(opacityShown * 100f).roundToInt()}%",
+                value = opacityShown,
+                range = 0.01f..1f,
+                active = ui.activeSlider == ActiveSlider.Opacity,
+                accent = CpColors.Amber,
+                onDragStart = { ui.beginSlider(ActiveSlider.Opacity) },
+                onValueChange = { ui.dragOpacity(it) },
+                onDragEnd = { ui.endSlider() },
+                modifier = Modifier.width(32.dp).height(172.dp)
+            )
+        }
     }
 
     // ------------------------------------------------ color ball (bottom-right, above tool bar)
@@ -285,6 +302,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 onClick = {
                     ui.eyedropperMode = false
                     ui.paperPanelOpen = false
+                    ui.blenderPanelOpen = false
                     controller.setTool(0)
                     ui.brushPanelOpen = !ui.brushPanelOpen
                 },
@@ -298,6 +316,7 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 onClick = {
                     ui.eyedropperMode = false
                     ui.brushPanelOpen = false
+                    ui.blenderPanelOpen = false
                     controller.setTool(1)
                 },
                 modifier = Modifier.weight(1f)
@@ -310,7 +329,22 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 onClick = {
                     ui.eyedropperMode = false
                     ui.brushPanelOpen = false
+                    ui.blenderPanelOpen = false
                     controller.setTool(3)
+                },
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(6.dp))
+            ToolToggle(
+                Icons.Rounded.AutoFixHigh,
+                "混色器",
+                selected = state.tool == 4 && !ui.eyedropperMode,
+                onClick = {
+                    ui.eyedropperMode = false
+                    ui.brushPanelOpen = false
+                    ui.paperPanelOpen = false
+                    controller.setTool(4)
+                    ui.blenderPanelOpen = !ui.blenderPanelOpen
                 },
                 modifier = Modifier.weight(1f)
             )
@@ -321,9 +355,34 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
                 selected = ui.eyedropperMode,
                 onClick = {
                     ui.brushPanelOpen = false
+                    ui.blenderPanelOpen = false
                     ui.toggleEyedropper()
                 },
                 modifier = Modifier.weight(1f)
+            )
+        }
+    }
+
+    // ------------------------------------------------ v0.8 blender drawer
+    AnimatedVisibility(
+        visible = ui.blenderPanelOpen,
+        modifier = Modifier.align(Alignment.BottomCenter),
+        enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+        exit = slideOutVertically(targetOffsetY = { it }) + fadeOut()
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth().height(brushDrawerHeight),
+            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+            color = CpColors.Panel,
+            border = BorderStroke(1.dp, CpColors.Stroke),
+            shadowElevation = 18.dp
+        ) {
+            BlenderDrawer(
+                controller = controller,
+                state = state,
+                compact = true,
+                onClose = { ui.blenderPanelOpen = false },
+                modifier = Modifier.fillMaxSize().blockCanvasTouches().navigationBarsPadding()
             )
         }
     }

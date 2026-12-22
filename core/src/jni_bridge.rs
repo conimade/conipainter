@@ -176,6 +176,54 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetB
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSelectBlenderPreset(
+    _env: JNIEnv,
+    _this: JObject,
+    blender_id: jint,
+) {
+    let _ = engine::send_cmd(EngineCmd::SelectBlenderPreset {
+        preset: blender_id.max(0) as u32,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetBrushBlendParams(
+    _env: JNIEnv,
+    _this: JObject,
+    resaturation: jfloat,
+    bleed: jfloat,
+    pickup_drag: jfloat,
+    sample_all_layers: jboolean,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetBrushBlendParams {
+        resaturation,
+        bleed,
+        pickup_drag,
+        sample_all_layers: sample_all_layers == JNI_TRUE,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetBrushBlendEnabled(
+    _env: JNIEnv,
+    _this: JObject,
+    enabled: jboolean,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetBrushBlendEnabled {
+        enabled: enabled == JNI_TRUE,
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetBlenderStrength(
+    _env: JNIEnv,
+    _this: JObject,
+    strength: jfloat,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetBlenderStrength(strength));
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeAddLayer(
     _env: JNIEnv,
     _this: JObject,

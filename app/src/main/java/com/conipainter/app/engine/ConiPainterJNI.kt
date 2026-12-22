@@ -35,6 +35,25 @@ object ConiPainterJNI {
     @JvmStatic external fun nativeSetToolType(toolType: Int)
     @JvmStatic external fun nativeSetBrushParams(sizePx: Float, opacity: Float, argbColor: Int)
 
+    // ---------------------------------------------------------- v0.8 blenders
+
+    /** FR-801: select one of the 6 blender presets (also switches toolType to 4). */
+    @JvmStatic external fun nativeSelectBlenderPreset(blenderId: Int)
+
+    /** FR-802: live 混色物理 sliders (resaturation / bleed / drag / all layers). */
+    @JvmStatic external fun nativeSetBrushBlendParams(
+        resaturation: Float,
+        bleed: Float,
+        pickupDrag: Float,
+        sampleAllLayers: Boolean
+    )
+
+    /** FR-802: enable/disable pigment pickup for the selected Brush Studio brush. */
+    @JvmStatic external fun nativeSetBrushBlendEnabled(enabled: Boolean)
+
+    /** FR-801: toolbar 混色力度 (0.01 ~ 1.0, shown as 1% ~ 100%). */
+    @JvmStatic external fun nativeSetBlenderStrength(strength: Float)
+
     @JvmStatic external fun nativeAddLayer(): Int
     @JvmStatic external fun nativeDeleteLayer(layerId: Int): Boolean
     @JvmStatic external fun nativeSelectLayer(layerId: Int)

@@ -10,6 +10,7 @@
 //! - Android JNI bridge + dedicated render thread (EGL / OpenGL ES 3.2 via glow)
 
 pub mod blend;
+pub mod blender;
 pub mod brush;
 pub mod brush_preset;
 pub mod brush_studio;
@@ -50,3 +51,6 @@ mod tests_v06;
 
 #[cfg(test)]
 mod tests_v07;
+
+#[cfg(test)]
+mod tests_v08;

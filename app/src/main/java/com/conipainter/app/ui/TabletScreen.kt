@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Colorize
 import androidx.compose.material.icons.rounded.FileDownload
@@ -168,6 +169,7 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
             ) {
                 ToolRailButton(Icons.Rounded.Brush, "笔刷库", state.tool == 0 && !ui.eyedropperMode) {
                     ui.eyedropperMode = false
+                    ui.blenderPanelOpen = false
                     controller.setTool(0)
                     ui.brushPanelOpen = !ui.brushPanelOpen
                 }
@@ -175,17 +177,28 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                 ToolRailButton(Icons.Rounded.FormatColorReset, "橡皮", state.tool == 1 && !ui.eyedropperMode) {
                     ui.eyedropperMode = false
                     ui.brushPanelOpen = false
+                    ui.blenderPanelOpen = false
                     controller.setTool(1)
                 }
                 Spacer(Modifier.height(4.dp))
                 ToolRailButton(Icons.Rounded.FormatColorFill, "油漆桶", state.tool == 3 && !ui.eyedropperMode) {
                     ui.eyedropperMode = false
                     ui.brushPanelOpen = false
+                    ui.blenderPanelOpen = false
                     controller.setTool(3)
+                }
+                Spacer(Modifier.height(4.dp))
+                ToolRailButton(Icons.Rounded.AutoFixHigh, "混色器", state.tool == 4 && !ui.eyedropperMode) {
+                    ui.eyedropperMode = false
+                    ui.brushPanelOpen = false
+                    ui.paperPanelOpen = false
+                    controller.setTool(4)
+                    ui.blenderPanelOpen = !ui.blenderPanelOpen
                 }
                 Spacer(Modifier.height(4.dp))
                 ToolRailButton(Icons.Rounded.Colorize, "吸管", ui.eyedropperMode) {
                     ui.brushPanelOpen = false
+                    ui.blenderPanelOpen = false
                     ui.toggleEyedropper()
                 }
                 Spacer(Modifier.height(4.dp))
@@ -225,18 +238,34 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                 Spacer(Modifier.height(4.dp))
                 Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
                 Spacer(Modifier.height(4.dp))
-                VerticalParamSlider(
-                    label = "透明",
-                    valueText = "${(opacityShown * 100f).roundToInt()}%",
-                    value = opacityShown,
-                    range = 0.01f..1f,
-                    active = ui.activeSlider == ActiveSlider.Opacity,
-                    accent = CpColors.Amber,
-                    onDragStart = { ui.beginSlider(ActiveSlider.Opacity) },
-                    onValueChange = { ui.dragOpacity(it) },
-                    onDragEnd = { ui.endSlider() },
-                    modifier = Modifier.fillMaxWidth().weight(1f)
-                )
+                if (ui.blenderActive) {
+                    val strength = ui.blendStrengthDisplay
+                    VerticalParamSlider(
+                        label = "力度",
+                        valueText = "${(strength * 100f).roundToInt()}%",
+                        value = strength,
+                        range = 0.01f..1f,
+                        active = ui.activeSlider == ActiveSlider.BlendStrength,
+                        accent = CpColors.Rose,
+                        onDragStart = { ui.beginSlider(ActiveSlider.BlendStrength) },
+                        onValueChange = { ui.dragBlendStrength(it) },
+                        onDragEnd = { ui.endSlider() },
+                        modifier = Modifier.fillMaxWidth().weight(1f)
+                    )
+                } else {
+                    VerticalParamSlider(
+                        label = "透明",
+                        valueText = "${(opacityShown * 100f).roundToInt()}%",
+                        value = opacityShown,
+                        range = 0.01f..1f,
+                        active = ui.activeSlider == ActiveSlider.Opacity,
+                        accent = CpColors.Amber,
+                        onDragStart = { ui.beginSlider(ActiveSlider.Opacity) },
+                        onValueChange = { ui.dragOpacity(it) },
+                        onDragEnd = { ui.endSlider() },
+                        modifier = Modifier.fillMaxWidth().weight(1f)
+                    )
+                }
                 Spacer(Modifier.height(6.dp))
                 Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
                 Spacer(Modifier.height(6.dp))
@@ -261,6 +290,32 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                     ui = ui,
                     controller = controller
                 )
+            }
+
+            // ------------------------------------------------ v0.8 blender panel
+            AnimatedVisibility(
+                visible = ui.blenderPanelOpen,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 72.dp, bottom = 16.dp),
+                enter = fadeIn(),
+                exit = fadeOut()
+            ) {
+                Surface(
+                    modifier = Modifier.width(390.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    color = CpColors.Panel,
+                    border = BorderStroke(1.dp, CpColors.Stroke),
+                    shadowElevation = 18.dp
+                ) {
+                    BlenderDrawer(
+                        controller = controller,
+                        state = state,
+                        compact = false,
+                        onClose = { ui.blenderPanelOpen = false },
+                        modifier = Modifier.fillMaxWidth().blockCanvasTouches().padding(8.dp)
+                    )
+                }
             }
 
             // ------------------------------------------------ brush library panel (8 presets)

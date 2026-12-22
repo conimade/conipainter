@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.8.0
+
+- **FR-801 涂抹与混色器**：新增 6 款混色器预设（只加水、柔和涂抹、粗毛刷推色、颗粒融合、刮刀涂抹、手指晕染）；工具栏独立 [混色器] 入口 + 6 款抽屉，混色时第二个滑杆变为 **混色力度 1%~100%**；引擎新增 `Tool::Blender`（toolType 4）与 `BrushReservoir` 首笔拾色储色器，笔尖首次落点即从画布吸取颜料，随后按 `pickup_drag` 拖拽颜料并叠加前景色。
+- **FR-802 混色物理**：`BrushBlendParams`（补水率 0~1、颜料流失 0~1、拖拽取样 0.50~0.99、取样所有图层），笔刷工坊新增第 7 个 **[混色]** 页签（滑块 + 取样开关 + 红蓝双色试画板）；所有参数随 `brush_library.json` 与 `.conibrush` 持久化，旧版文件缺失字段时按默认值无损迁移（包版本升到 2，仍可读 v1 包）。
+- **FR-803 跨瓦片混色与安全**：采样走双线性跨瓦片查询，画布边缘按边缘像素钳制（不出现黑边）；笔画开始时冻结读取快照（单层 Arc 克隆 / 多层 `SampleAllLayersCache`），不读取本次笔画自身的写入；预乘 alpha 混合避免透明边缘发黑；Alpha 锁定下混色只改 RGB、不越界新增像素；混色笔画逐步直绘并完整进入撤销/重做。
+- **接口与版本**：新增 JNI `nativeSelectBlenderPreset`、`nativeSetBrushBlendParams`、`nativeSetBrushBlendEnabled`、`nativeSetBlenderStrength`；应用 versionCode 8 / versionName `0.8.0`。
+
 ## v0.7.0
 
 - **FR-701 笔刷库**：内置 35 款笔刷（素描 5、水墨 5、水彩 5、油画 5、粉彩 5、喷枪 4、特效 4、橡皮 2），完整六维 `BrushDescriptor` 参数；支持 8 大分类导航 + 波形缩略图卡片、复制/自定义分组、长按拖拽跨分组、分组导出；内置笔刷可编辑并显示橙色修改标记、不可删除、一键重置出厂；独立 `brush_library.json` 原子持久化（失败时内存回退且不覆盖损坏文件）。

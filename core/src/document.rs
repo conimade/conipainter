@@ -1,4 +1,8 @@
 use crate::blend::source_over_blend;
+use crate::blender::{
+    premul_from_argb, premul_to_straight_rgba, BlendSampleSource, BlendStrokeState,
+    SampleAllLayersCache,
+};
 use crate::brush::{Dab, StrokeInterpolator, StrokePoint, Tool};
 use crate::brush_preset::{BrushId, BrushPreset};
 use crate::brush_studio::{
@@ -65,6 +69,8 @@ pub struct ActiveStroke {
     pub descriptor: Option<BrushDescriptor>,
     /// v0.7 deterministic dab generator (Xoshiro256++ seeded per stroke).
     pub v07_gen: Option<V07StrokeGenerator>,
+    /// v0.8 pigment pickup/blending state. Frozen canvas snapshot + reservoir.
+    pub blend: Option<BlendStrokeState>,
 }
 
 impl ActiveStroke {
@@ -687,6 +693,7 @@ impl Document {
             paper,
             descriptor: None,
             v07_gen: None,
+            blend: None,
         };
         let touched = stamp_dab(
             &mut self.layers,
@@ -709,6 +716,32 @@ impl Document {
         p: StrokePoint,
         tilt_rad: f32,
         orientation_rad: f32,
+    ) -> Result<Vec<TileCoord>, String> {
+        self.begin_stroke_v07_with_blend(
+            desc,
+            base_size,
+            opacity,
+            color_argb,
+            p,
+            tilt_rad,
+            orientation_rad,
+            1.0,
+        )
+    }
+
+    /// v0.8 FR-801: same as `begin_stroke_v07`, but the toolbar "混色力度" is
+    /// threaded into the pigment reservoir. `blend_strength` only matters for
+    /// descriptors with `blend_enabled`.
+    pub fn begin_stroke_v07_with_blend(
+        &mut self,
+        desc: &BrushDescriptor,
+        base_size: f32,
+        opacity: f32,
+        color_argb: u32,
+        p: StrokePoint,
+        tilt_rad: f32,
+        orientation_rad: f32,
+        blend_strength: f32,
     ) -> Result<Vec<TileCoord>, String> {
         let index = self.active_paint_index()?;
         let layer_id = self.layers[index].id;
@@ -748,6 +781,30 @@ impl Document {
             orientation_rad,
         );
         let first_dabs = gen.initial_dabs(p, tilt_rad, orientation_rad);
+        // v0.8: freeze the sampling source before the first dab. Reads during
+        // the stroke never observe this stroke's own writes (ping-pong safety).
+        let blend = if d.blend_enabled && !is_eraser {
+            let params = d.blend.sanitized();
+            let source = if params.sample_all_layers {
+                BlendSampleSource::AllLayers(SampleAllLayersCache::capture(
+                    &self.layers,
+                    self.width,
+                    self.height,
+                ))
+            } else {
+                BlendSampleSource::ActiveLayer(self.layers[index].tiles.clone())
+            };
+            Some(BlendStrokeState::new(
+                params,
+                premul_from_argb(color_argb),
+                source,
+                blend_strength,
+                self.width as i32,
+                self.height as i32,
+            ))
+        } else {
+            None
+        };
         let mut stroke = ActiveStroke {
             layer_id,
             tool,
@@ -761,6 +818,7 @@ impl Document {
             paper,
             descriptor: Some(d),
             v07_gen: Some(gen),
+            blend,
         };
         let mut set: HashSet<TileCoord> = HashSet::new();
         for dab in &first_dabs {
@@ -1943,11 +2001,36 @@ fn stamp_v07_dab(
     let sin_a = dab.rotation_rad.sin();
     let outer2 = outer * outer;
 
+    // v0.8 FR-801: sample the frozen canvas under this dab and advance the
+    // pigment reservoir exactly once per dab. The returned colour is straight
+    // (un-premultiplied) RGBA so the tile source-over path stays unchanged.
+    let blend_stroke = stroke.blend.is_some() && !is_eraser;
+    let blend_color: Option<[f32; 4]> = if blend_stroke {
+        stroke.blend.as_mut().and_then(|b| {
+            let picked = b.sample_and_step(
+                dab.x,
+                dab.y,
+                (rx.max(ry) * 0.8).max(1.0),
+                dab.pressure,
+            );
+            premul_to_straight_rgba(picked)
+        })
+    } else {
+        None
+    };
+    // A pure smudge (resaturation 0) over an empty region carries no pigment;
+    // painting the foreground colour instead would defeat the blender.
+    if blend_stroke && blend_color.is_none() {
+        return Vec::new();
+    }
+
     let stroke_op = stroke.opacity.clamp(0.0, 1.0).max(1e-4);
     let op_m = (dab.opacity / stroke_op).clamp(0.0, 1.0);
     let flow = dab.flow.clamp(0.0, 1.0);
     let [cr8, cg8, cb8, ca8] = argb_to_rgba(dab.color_argb);
-    let direct = dab.color_argb != stroke.color_argb;
+    // Blending strokes paint sequentially per dab (carried pigment changes
+    // along the stroke), so they never accumulate the max-coverage mask.
+    let direct = blend_color.is_some() || dab.color_argb != stroke.color_argb;
     let eraser_color = [cr8 as f32, cg8 as f32, cb8 as f32, ca8 as f32];
     let tex_arc = if dab.texture_id != 0 {
         dab_texture_pixels(dab.texture_id)
@@ -2065,6 +2148,37 @@ fn stamp_v07_dab(
                     if direct {
                         let a = (cov_eff * stroke_op).clamp(0.0, 1.0);
                         let p = &mut tile.pixels[off..off + 4];
+                        if let Some(c) = blend_color {
+                            let ca = (c[3] / 255.0).clamp(0.0, 1.0);
+                            if alpha_locked {
+                                // Alpha lock keeps the original transparency
+                                // curve; only RGB pigment is pushed around.
+                                let t = p[3] as f32 / 255.0;
+                                let aa = (a * ca * t).clamp(0.0, 1.0);
+                                let inv = 1.0 - aa;
+                                p[0] = (c[0] * aa + p[0] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[1] = (c[1] * aa + p[1] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[2] = (c[2] * aa + p[2] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                            } else {
+                                // Premultiplied source-over: tile RGB is stored
+                                // premultiplied by alpha, which prevents dark
+                                // halos on transparent edges.
+                                let sa = (a * ca).clamp(0.0, 1.0);
+                                let inv = 1.0 - sa;
+                                p[0] = (c[0] * sa + p[0] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[1] = (c[1] * sa + p[1] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[2] = (c[2] * sa + p[2] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[3] = (c[3] * a + p[3] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                            }
+                            continue;
+                        }
                         let inv = 1.0 - a;
                         if is_eraser {
                             p[0] = (p[0] as f32 * inv + 0.5) as u8;

@@ -16,7 +16,7 @@ import com.conipainter.app.engine.GalleryExport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
-enum class ActiveSlider { None, Size, Opacity }
+enum class ActiveSlider { None, Size, Opacity, BlendStrength }
 
 /**
  * Transient UI state shared by the compact (phone) and expanded (tablet)
@@ -38,6 +38,7 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         private set
     private var liveSize by mutableFloatStateOf(24f)
     private var liveOpacity by mutableFloatStateOf(1f)
+    private var liveBlendStrength by mutableFloatStateOf(0.5f)
 
     var colorPopupOpen by mutableStateOf(false)
     /** Compact: bottom layer drawer; tablet: right-side layer panel. */
@@ -65,6 +66,9 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
 
     // --- v0.3 brush library drawer ---
     var brushPanelOpen by mutableStateOf(false)
+
+    // --- v0.8 blender drawer ---
+    var blenderPanelOpen by mutableStateOf(false)
 
     // --- v0.3 ColorDrop drag-to-fill + 0.4s tolerance bar ---
     var colorDropActive by mutableStateOf(false)
@@ -221,6 +225,11 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         get() = if (activeSlider == ActiveSlider.Size) liveSize else controller.state.activeSize
     val opacityDisplay: Float
         get() = if (activeSlider == ActiveSlider.Opacity) liveOpacity else controller.state.activeOpacity
+    /** v0.8: the second toolbar slider becomes 混色力度 while BLENDER is active. */
+    val blendStrengthDisplay: Float
+        get() = if (activeSlider == ActiveSlider.BlendStrength) liveBlendStrength else controller.state.blenderStrength
+    val blenderActive: Boolean
+        get() = controller.state.tool == 4
     val stabilizerDisplay: Float
         get() = if (stabilizerDragging) liveStabilizer else controller.state.stabilizerLevel
 
@@ -228,6 +237,7 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         val st = controller.state
         liveSize = st.activeSize
         liveOpacity = st.activeOpacity
+        liveBlendStrength = st.blenderStrength
         activeSlider = kind
     }
 
@@ -241,6 +251,12 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
         if (activeSlider != ActiveSlider.Opacity) return
         liveOpacity = v.coerceIn(0.01f, 1f)
         controller.setBrushParamsLive(liveSize, liveOpacity)
+    }
+
+    fun dragBlendStrength(v: Float) {
+        if (activeSlider != ActiveSlider.BlendStrength) return
+        liveBlendStrength = v.coerceIn(0.01f, 1f)
+        controller.setBlenderStrengthLive(liveBlendStrength)
     }
 
     fun endSlider() {

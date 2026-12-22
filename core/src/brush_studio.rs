@@ -5,6 +5,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
+use crate::blender::BrushBlendParams;
 use crate::brush::StrokePoint;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -19,7 +20,9 @@ pub const CUSTOM_TEXTURE_SIZE: usize = 256;
 pub const CUSTOM_TEXTURE_PIXELS: usize = CUSTOM_TEXTURE_SIZE * CUSTOM_TEXTURE_SIZE;
 pub const THUMB_SIZE: usize = 128;
 pub const PACK_MAGIC: &[u8; 8] = b"CONIBRSH";
-pub const PACK_VERSION: u16 = 1;
+pub const PACK_VERSION: u16 = 2;
+/// v0.7 packs predate the blending fields; they are still importable.
+const PACK_VERSION_V07: u16 = 1;
 pub const MAX_PACK_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DAB_INSTANCES_PER_FRAME: usize = 1500;
 pub const FIRST_CUSTOM_TEXTURE_ID: u32 = 1000;
@@ -97,6 +100,15 @@ pub struct BrushDescriptor {
     pub hue_jitter: f32,           // 色相随机偏移 (0.0 ~ 0.5)
     pub saturation_jitter: f32,    // 饱和度随机偏移 (0.0 ~ 0.5)
     pub brightness_jitter: f32,    // 明度随机偏移 (0.0 ~ 0.5)
+
+    // 7. v0.8 混色物理维度 (Pigment Pickup & Blending)
+    /// 开启后该画笔边画边沾染画布底色并混色。
+    #[serde(default)]
+    pub blend_enabled: bool,
+    /// 颜料补充量 / 混色率 / 拖尾长度 / 采样所有图层。旧 v0.7
+    /// brush_library.json 缺失此块时自动使用默认值，实现无损迁移。
+    #[serde(default)]
+    pub blend: BrushBlendParams,
 }
 
 /// 生成 ConiPainter v0.7 出厂内置 35 款专业笔刷初始化表
@@ -131,6 +143,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-sketch-02".into(),
@@ -166,6 +180,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-sketch-03".into(),
@@ -201,6 +217,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-sketch-04".into(),
@@ -236,6 +254,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-sketch-05".into(),
@@ -265,6 +285,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
 
         // ==================== 二、水墨勾线类 (5款) ====================
@@ -296,6 +318,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-ink-07".into(),
@@ -325,6 +349,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-ink-08".into(),
@@ -366,6 +392,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-ink-09".into(),
@@ -395,6 +423,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-ink-10".into(),
@@ -430,6 +460,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
 
         // ==================== 三、水彩类 (5款) ====================
@@ -461,6 +493,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.01,
             saturation_jitter: 0.03,
             brightness_jitter: 0.03,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-wc-12".into(),
@@ -490,6 +524,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.01,
             saturation_jitter: 0.02,
             brightness_jitter: 0.02,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-wc-13".into(),
@@ -519,6 +555,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.02,
             saturation_jitter: 0.04,
             brightness_jitter: 0.05,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-wc-14".into(),
@@ -548,6 +586,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.02,
             brightness_jitter: 0.03,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-wc-15".into(),
@@ -577,6 +617,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
 
         // ==================== 四、油画厚刷类 (5款) ====================
@@ -608,6 +650,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.01,
             saturation_jitter: 0.02,
             brightness_jitter: 0.03,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-oil-17".into(),
@@ -637,6 +681,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.015,
             saturation_jitter: 0.03,
             brightness_jitter: 0.04,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-oil-18".into(),
@@ -666,6 +712,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.01,
             saturation_jitter: 0.02,
             brightness_jitter: 0.02,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-oil-19".into(),
@@ -701,6 +749,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.01,
             brightness_jitter: 0.02,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-oil-20".into(),
@@ -730,6 +780,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.01,
             saturation_jitter: 0.02,
             brightness_jitter: 0.03,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
 
         // ==================== 五、粉彩炭笔类 (5款) ====================
@@ -761,6 +813,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.02,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-pastel-22".into(),
@@ -790,6 +844,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.02,
             saturation_jitter: 0.08,
             brightness_jitter: 0.04,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-pastel-23".into(),
@@ -819,6 +875,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.01,
             saturation_jitter: 0.04,
             brightness_jitter: 0.03,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-pastel-24".into(),
@@ -854,6 +912,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.02,
             brightness_jitter: 0.02,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-pastel-25".into(),
@@ -883,6 +943,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
 
         // ==================== 六、喷枪类 (4款) ====================
@@ -914,6 +976,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-air-27".into(),
@@ -943,6 +1007,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-air-28".into(),
@@ -978,6 +1044,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.01,
             saturation_jitter: 0.03,
             brightness_jitter: 0.05,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-air-29".into(),
@@ -1007,6 +1075,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
 
         // ==================== 七、纹理特效类 (4款) ====================
@@ -1050,6 +1120,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.03,
             saturation_jitter: 0.08,
             brightness_jitter: 0.08,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-fx-31".into(),
@@ -1091,6 +1163,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.08,
             saturation_jitter: 0.12,
             brightness_jitter: 0.15,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-fx-32".into(),
@@ -1126,6 +1200,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.02,
             saturation_jitter: 0.05,
             brightness_jitter: 0.06,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-fx-33".into(),
@@ -1161,6 +1237,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.05,
             saturation_jitter: 0.10,
             brightness_jitter: 0.12,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
 
         // ==================== 八、橡皮类 (2款) ====================
@@ -1192,6 +1270,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
         BrushDescriptor {
             uuid: "builtin-eraser-35".into(),
@@ -1221,6 +1301,8 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             hue_jitter: 0.0,
             saturation_jitter: 0.0,
             brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
         },
     ]
 }
@@ -1305,6 +1387,7 @@ impl BrushDescriptor {
         self.hue_jitter = finite_or(self.hue_jitter, 0.0).clamp(0.0, 0.5);
         self.saturation_jitter = finite_or(self.saturation_jitter, 0.0).clamp(0.0, 0.5);
         self.brightness_jitter = finite_or(self.brightness_jitter, 0.0).clamp(0.0, 0.5);
+        self.blend.sanitize();
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -3224,6 +3307,83 @@ struct BrushPackPayload {
     textures: Vec<PackTexture>,
 }
 
+/// Exact v0.7 bincode layout, kept only so old .conibrush files still load
+/// losslessly after v0.8 appended the blending fields.
+#[derive(Debug, Deserialize)]
+struct BrushDescriptorV07 {
+    uuid: String,
+    name: String,
+    category: String,
+    is_built_in: bool,
+    is_eraser: bool,
+    dab_texture_id: u32,
+    roundness: f32,
+    base_angle_deg: f32,
+    follow_stroke_dir: bool,
+    default_size: f32,
+    spacing_ratio: f32,
+    scatter_radius: f32,
+    count_per_step: u32,
+    taper_start: f32,
+    taper_end: f32,
+    size_dynamics: DynamicMapping,
+    opacity_dynamics: DynamicMapping,
+    flow_dynamics: DynamicMapping,
+    angle_jitter: f32,
+    grain_enabled: bool,
+    grain_penetration: f32,
+    grain_blend_mode: u8,
+    wet_edge_strength: f32,
+    wet_edge_width: f32,
+    hue_jitter: f32,
+    saturation_jitter: f32,
+    brightness_jitter: f32,
+}
+
+impl BrushDescriptorV07 {
+    fn into_current(self) -> BrushDescriptor {
+        BrushDescriptor {
+            uuid: self.uuid,
+            name: self.name,
+            category: self.category,
+            is_built_in: self.is_built_in,
+            is_eraser: self.is_eraser,
+            dab_texture_id: self.dab_texture_id,
+            roundness: self.roundness,
+            base_angle_deg: self.base_angle_deg,
+            follow_stroke_dir: self.follow_stroke_dir,
+            default_size: self.default_size,
+            spacing_ratio: self.spacing_ratio,
+            scatter_radius: self.scatter_radius,
+            count_per_step: self.count_per_step,
+            taper_start: self.taper_start,
+            taper_end: self.taper_end,
+            size_dynamics: self.size_dynamics,
+            opacity_dynamics: self.opacity_dynamics,
+            flow_dynamics: self.flow_dynamics,
+            angle_jitter: self.angle_jitter,
+            grain_enabled: self.grain_enabled,
+            grain_penetration: self.grain_penetration,
+            grain_blend_mode: self.grain_blend_mode,
+            wet_edge_strength: self.wet_edge_strength,
+            wet_edge_width: self.wet_edge_width,
+            hue_jitter: self.hue_jitter,
+            saturation_jitter: self.saturation_jitter,
+            brightness_jitter: self.brightness_jitter,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BrushPackPayloadV07 {
+    schema_version: u32,
+    brushes: Vec<BrushDescriptorV07>,
+    thumbnails: Vec<Vec<u8>>,
+    textures: Vec<PackTexture>,
+}
+
 fn crc32_ieee(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &b in data {
@@ -3316,7 +3476,7 @@ impl BrushLibrary {
             return Err("不是有效的 .conibrush 笔刷包（文件头不匹配）".to_string());
         }
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        if version != PACK_VERSION {
+        if version != PACK_VERSION && version != PACK_VERSION_V07 {
             return Err(format!("不支持的笔刷包版本: {}", version));
         }
         let count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
@@ -3346,8 +3506,22 @@ impl BrushLibrary {
         if crc32_ieee(&raw) != crc {
             return Err("笔刷包 CRC32 校验失败，文件可能已损坏".to_string());
         }
-        let payload: BrushPackPayload =
-            bincode::deserialize(&raw).map_err(|_| "笔刷包内容格式不兼容".to_string())?;
+        let payload: BrushPackPayload = if version == PACK_VERSION_V07 {
+            let old: BrushPackPayloadV07 =
+                bincode::deserialize(&raw).map_err(|_| "笔刷包内容格式不兼容".to_string())?;
+            BrushPackPayload {
+                schema_version: old.schema_version,
+                brushes: old
+                    .brushes
+                    .into_iter()
+                    .map(BrushDescriptorV07::into_current)
+                    .collect(),
+                thumbnails: old.thumbnails,
+                textures: old.textures,
+            }
+        } else {
+            bincode::deserialize(&raw).map_err(|_| "笔刷包内容格式不兼容".to_string())?
+        };
         if payload.schema_version > LIBRARY_SCHEMA_VERSION {
             return Err("笔刷包来自更高版本，无法导入".to_string());
         }

@@ -1,6 +1,6 @@
 [package]
 name = "conipainter_core"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "ConiPainter v0.7 Rust core engine (tile COW, 35-brush Studio, stroke generator, GPU instancing, paper grain system, EGL/GLES renderer, JNI bridge)"
 publish = false

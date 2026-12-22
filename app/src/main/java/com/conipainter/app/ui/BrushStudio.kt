@@ -79,6 +79,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -1227,6 +1228,20 @@ private fun BrushStudioContent(
                     val density = scaleDensity
                     val w = size.width
                     val h = size.height
+                    // v0.8: the 混色 tab paints on a red/blue board so carried
+                    // pigment and the pickup direction are visible at a glance.
+                    val blendBoard = selectedTab == 6
+                    if (blendBoard) {
+                        val strips = 72
+                        for (s in 0 until strips) {
+                            val t = s / (strips - 1f)
+                            drawRect(
+                                color = blendBoardColor(t),
+                                topLeft = Offset(w * t, 0f),
+                                size = Size(w / (strips - 1f) + 1f, h)
+                            )
+                        }
+                    }
                     allStrokes.forEach { stroke ->
                         if (stroke.isEmpty()) return@forEach
                         val n = stroke.size
@@ -1246,6 +1261,17 @@ private fun BrushStudioContent(
                             val alpha = (opM * flowM * if (desc.isEraser) 0.85f else 0.95f).coerceIn(0.04f, 1f)
                             val cx = p.x * w
                             val cy = p.y * h
+                            // Blend preview: low 补水率 keeps the sampled board
+                            // colour, high 补水率 replaces it with the foreground.
+                            val inkColor = if (blendBoard) {
+                                lerp(
+                                    blendBoardColor(p.x),
+                                    baseColor,
+                                    desc.blendResaturation.coerceIn(0f, 1f)
+                                )
+                            } else {
+                                baseColor
+                            }
                             val count = desc.countPerStep.coerceIn(1, 4)
                             val scatter = desc.scatterRadius.coerceIn(0f, 3f) * diameter * 0.5f
                             if (count > 1 || scatter > 0.5f) {
@@ -1253,7 +1279,7 @@ private fun BrushStudioContent(
                                     val ang = (i * 1.7f + c * 2.399f)
                                     val rad = scatter * ((i * 13 + c * 7) % 10 / 10f)
                                     drawCircle(
-                                        color = baseColor.copy(alpha = alpha),
+                                        color = inkColor.copy(alpha = alpha),
                                         radius = diameter * 0.5f,
                                         center = Offset(cx + kotlin.math.cos(ang) * rad, cy + kotlin.math.sin(ang) * rad)
                                     )
@@ -1261,7 +1287,7 @@ private fun BrushStudioContent(
                             } else if (i > 0) {
                                 val prev = stroke[i - 1]
                                 drawLine(
-                                    color = baseColor.copy(alpha = alpha),
+                                    color = inkColor.copy(alpha = alpha),
                                     start = Offset(prev.x * w, prev.y * h),
                                     end = Offset(cx, cy),
                                     strokeWidth = diameter * desc.roundness.coerceIn(0.15f, 1f),
@@ -1269,7 +1295,7 @@ private fun BrushStudioContent(
                                 )
                             } else {
                                 drawCircle(
-                                    color = baseColor.copy(alpha = alpha),
+                                    color = inkColor.copy(alpha = alpha),
                                     radius = diameter * 0.5f,
                                     center = Offset(cx, cy)
                                 )
@@ -1279,7 +1305,11 @@ private fun BrushStudioContent(
                 }
                 if (strokes.isEmpty() && currentStroke.isEmpty()) {
                     Text(
-                        "在此滑动试画 · 压力/速度实时驱动动态参数",
+                        if (selectedTab == 6) {
+                            "在双色板上涂抹 · 观察颜料拾取与拖拽混色"
+                        } else {
+                            "在此滑动试画 · 压力/速度实时驱动动态参数"
+                        },
                         color = Color(0x88333333),
                         fontSize = 10.sp,
                         modifier = Modifier.align(Alignment.Center)
@@ -1298,7 +1328,7 @@ private fun BrushStudioContent(
                     .background(Color(0x14000000))
                     .padding(vertical = 4.dp)
             ) {
-                val tabs = listOf("笔尖", "路径", "动态", "纸纹", "湿边", "色彩")
+                val tabs = listOf("笔尖", "路径", "动态", "纸纹", "湿边", "色彩", "混色")
                 tabs.forEachIndexed { idx, name ->
                     val sel = selectedTab == idx
                     Box(
@@ -1350,7 +1380,8 @@ private fun BrushStudioContent(
                     2 -> DynamicsTab(d, onChange = { descriptor = it })
                     3 -> GrainTab(d, onChange = { descriptor = it })
                     4 -> WetEdgeTab(d, onChange = { descriptor = it })
-                    else -> ColorTab(d, onChange = { descriptor = it })
+                    5 -> ColorTab(d, onChange = { descriptor = it })
+                    else -> BlendTab(d, onChange = { descriptor = it })
                 }
             }
         }
@@ -1580,6 +1611,69 @@ private fun ColorTab(d: BrushDescriptorUi, onChange: (BrushDescriptorUi) -> Unit
     StudioSlider("明度抖动", d.brightnessJitter, 0f..0.5f, String.format("%.2f", d.brightnessJitter)) {
         onChange(d.copy(brightnessJitter = it))
     }
+}
+
+/**
+ * v0.8 FR-802 混色物理 tab. The values are saved with the brush descriptor, so
+ * they persist in brush_library.json and in .conibrush packs.
+ */
+@Composable
+private fun BlendTab(d: BrushDescriptorUi, onChange: (BrushDescriptorUi) -> Unit) {
+    StudioSection("颜料拾取")
+    StudioSwitchRow("启用混色物理", d.blendEnabled) {
+        onChange(d.copy(blendEnabled = it))
+    }
+    Text(
+        "开启后该笔刷会先吸取画布颜料，再与前景色混合后落笔。",
+        color = CpColors.TextMuted,
+        fontSize = 9.sp,
+        modifier = Modifier.padding(bottom = 4.dp)
+    )
+    StudioSlider(
+        "补水率",
+        d.blendResaturation,
+        0f..1f,
+        (d.blendResaturation * 100f).roundToInt().toString() + "%"
+    ) { onChange(d.copy(blendResaturation = it)) }
+    Text(
+        "越高越接近前景色，越低越像清水/涂抹。",
+        color = CpColors.TextMuted,
+        fontSize = 9.sp
+    )
+    StudioSlider(
+        "颜料流失",
+        d.blendBleed,
+        0f..1f,
+        (d.blendBleed * 100f).roundToInt().toString() + "%"
+    ) { onChange(d.copy(blendBleed = it)) }
+    StudioSlider(
+        "拖拽取样",
+        d.blendPickupDrag,
+        0.50f..0.99f,
+        (d.blendPickupDrag * 100f).roundToInt().toString() + "%"
+    ) { onChange(d.copy(blendPickupDrag = it)) }
+    Text(
+        "拖拽取样越高，颜料被带得越远（涂抹手指最明显）。",
+        color = CpColors.TextMuted,
+        fontSize = 9.sp
+    )
+    Spacer(Modifier.height(4.dp))
+    StudioSection("取样范围")
+    StudioSwitchRow("取样所有图层", d.blendSampleAllLayers) {
+        onChange(d.copy(blendSampleAllLayers = it))
+    }
+    Text(
+        "当前图层为空白时请开启此项，否则没有颜料可混（上方试画板会保持干净）。",
+        color = CpColors.TextMuted,
+        fontSize = 9.sp
+    )
+}
+
+/** Red → blue test board used by the 混色 tab to show carried pigment. */
+private fun blendBoardColor(nx: Float): Color {
+    val t = ((nx - 0.32f) / 0.36f).coerceIn(0f, 1f)
+    fun mix(a: Float, b: Float) = a + (b - a) * t
+    return Color(mix(0.91f, 0.18f), mix(0.27f, 0.42f), mix(0.24f, 1.0f))
 }
 
 @Composable

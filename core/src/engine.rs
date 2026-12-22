@@ -1,3 +1,6 @@
+use crate::blender::{
+    blender_descriptor, blender_presets_json, BlenderPresetId, BrushBlendParams,
+};
 use crate::brush::{StrokePoint, Tool};
 use crate::brush_preset::{
     adjust_size_by_step, BrushId, BrushPresetRegistry, BrushRegistryData, PRESETS,
@@ -49,6 +52,20 @@ pub enum EngineCmd {
     SetStabilizerLevel(f32),
     SampleColor { x: f32, y: f32, reply: Sender<i32> },
     SetToolType(u8),
+    /// v0.8 FR-801: selects one of the 6 blender presets and switches to the
+    /// BLENDER tool (toolType 4).
+    SelectBlenderPreset { preset: u32 },
+    /// v0.8 FR-802: live 混色物理 sliders from Brush Studio.
+    SetBrushBlendParams {
+        resaturation: f32,
+        bleed: f32,
+        pickup_drag: f32,
+        sample_all_layers: bool,
+    },
+    /// v0.8 FR-802: enables/disables blending for the selected brush.
+    SetBrushBlendEnabled { enabled: bool },
+    /// v0.8 FR-801: toolbar 混色力度 (1% ~ 100%).
+    SetBlenderStrength(f32),
     SetBrushParams { size: f32, opacity: f32, argb: u32 },
     SelectBrushPreset { brush_id: u32 },
     ResetBrushPreset { brush_id: u32 },
@@ -448,6 +465,14 @@ struct UiSnapshot {
     brush_library_version: u64,
     brush_library_load_error: bool,
     v07_active: bool,
+    // v0.8 blender tool state
+    blender_preset: u32,
+    blender_strength: f32,
+    blender_sample_all_layers: bool,
+    blender_resaturation: f32,
+    blender_bleed: f32,
+    blender_pickup_drag: f32,
+    blender_presets: serde_json::Value,
 }
 
 #[derive(PartialEq)]
@@ -524,6 +549,12 @@ struct EngineState {
     v07_active: bool,
     v07_last_brush: Option<String>,
     v07_last_eraser: Option<String>,
+    // v0.8 blender tool state
+    blender_preset: BlenderPresetId,
+    blender_params: BrushBlendParams,
+    blender_strength: f32,
+    blender_sample_all_layers: bool,
+    blender_size: f32,
 }
 
 impl EngineState {
@@ -677,7 +708,11 @@ impl EngineState {
     }
 
     fn active_size_opacity(&self) -> (f32, f32) {
-        self.brushes.active_params()
+        if self.tool == Tool::Blender {
+            (self.blender_size, 1.0)
+        } else {
+            self.brushes.active_params()
+        }
     }
 
     /// v0.6 FR-602: keeps Document.brush_grain in sync with the currently
@@ -963,6 +998,14 @@ impl EngineState {
             brush_library_version: self.brush_library.version,
             brush_library_load_error: self.brush_library.load_error,
             v07_active: self.v07_active,
+            blender_preset: self.blender_preset.as_u32(),
+            blender_strength: self.blender_strength,
+            blender_sample_all_layers: self.blender_sample_all_layers,
+            blender_resaturation: self.blender_params.resaturation,
+            blender_bleed: self.blender_params.bleed,
+            blender_pickup_drag: self.blender_params.pickup_drag,
+            blender_presets: serde_json::from_str(&blender_presets_json())
+                .unwrap_or(serde_json::Value::Array(Vec::new())),
         };
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
     }
@@ -1080,7 +1123,22 @@ impl EngineState {
             pressure: spr,
         };
         let (size, opacity) = self.active_size_opacity();
-        let result = if self.v07_active {
+        let result = if self.tool == Tool::Blender {
+            let mut desc = blender_descriptor(self.blender_preset, self.blender_sample_all_layers);
+            desc.blend = self.blender_params;
+            desc.blend.sample_all_layers = self.blender_sample_all_layers;
+            desc.default_size = self.blender_size;
+            self.doc.begin_stroke_v07_with_blend(
+                &desc,
+                size,
+                opacity,
+                self.color_argb,
+                filtered,
+                tilt,
+                angle,
+                self.blender_strength,
+            )
+        } else if self.v07_active {
             let desc = self.brush_library.selected();
             self.doc
                 .begin_stroke_v07(&desc, size, opacity, self.color_argb, filtered, tilt, angle)
@@ -1700,12 +1758,79 @@ impl EngineState {
                         self.sync_brush_grain();
                         self.schedule_brush_settings_save();
                     }
+                    Tool::Blender => {
+                        // v0.8: keep the blender preset/strength; the brush
+                        // library selection is left untouched so switching back
+                        // to BRUSH restores the previous v0.7 brush.
+                    }
                     Tool::Eyedropper | Tool::FloodFill => {}
                 }
             }
+            EngineCmd::SelectBlenderPreset { preset } => {
+                if let Some(p) = BlenderPresetId::from_u32(preset) {
+                    self.blender_preset = p;
+                    self.blender_params = p.params();
+                    self.blender_size = p.default_size();
+                    self.tool = Tool::Blender;
+                    self.paint_dirty = true;
+                }
+            }
+            EngineCmd::SetBlenderStrength(strength) => {
+                self.blender_strength = if strength.is_finite() {
+                    strength.clamp(0.01, 1.0)
+                } else {
+                    0.5
+                };
+            }
+            EngineCmd::SetBrushBlendParams {
+                resaturation,
+                bleed,
+                pickup_drag,
+                sample_all_layers,
+            } => {
+                let params = BrushBlendParams {
+                    resaturation,
+                    bleed,
+                    pickup_drag,
+                    sample_all_layers,
+                }
+                .sanitized();
+                if self.tool == Tool::Blender {
+                    self.blender_params = params;
+                    self.blender_sample_all_layers = sample_all_layers;
+                } else if self.brush_library.data.selected_uuid.is_some() {
+                    let mut desc = self.brush_library.selected();
+                    desc.blend = params;
+                    desc.blend_enabled = true;
+                    if let Err(err) = self.brush_library.update(desc) {
+                        self.push_message(err);
+                    } else {
+                        self.schedule_brush_library_save();
+                        self.paint_dirty = true;
+                    }
+                }
+            }
+            EngineCmd::SetBrushBlendEnabled { enabled } => {
+                if self.brush_library.data.selected_uuid.is_some() {
+                    let mut desc = self.brush_library.selected();
+                    desc.blend_enabled = enabled;
+                    if let Err(err) = self.brush_library.update(desc) {
+                        self.push_message(err);
+                    } else {
+                        self.schedule_brush_library_save();
+                        self.paint_dirty = true;
+                    }
+                }
+            }
             EngineCmd::SetBrushParams { size, opacity, argb } => {
-                let selected = self.brushes.selected();
-                self.brushes.set_params(selected, size, opacity);
+                if self.tool == Tool::Blender {
+                    if size.is_finite() {
+                        self.blender_size = size.clamp(1.0, 200.0);
+                    }
+                } else {
+                    let selected = self.brushes.selected();
+                    self.brushes.set_params(selected, size, opacity);
+                }
                 if argb != 0 {
                     self.color_argb = argb;
                 }
@@ -2630,6 +2755,11 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         v07_active: false,
         v07_last_brush: None,
         v07_last_eraser: None,
+        blender_preset: BlenderPresetId::JustAddWater,
+        blender_params: BlenderPresetId::JustAddWater.params(),
+        blender_strength: 0.5,
+        blender_sample_all_layers: false,
+        blender_size: BlenderPresetId::JustAddWater.default_size(),
     };
     if state.brush_library.loaded_from_disk {
         let desc = state.brush_library.selected();

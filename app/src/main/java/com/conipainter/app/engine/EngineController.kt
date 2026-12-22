@@ -97,6 +97,14 @@ data class UiState(
     val brushLibraryVersion: Long = 0L,
     val brushLibraryLoadError: Boolean = false,
     val v07Active: Boolean = false,
+    // v0.8 pigment pickup & blenders
+    val blenderPreset: Int = 0,
+    val blenderStrength: Float = 0.5f,
+    val blenderSampleAllLayers: Boolean = false,
+    val blenderResaturation: Float = 0f,
+    val blenderBleed: Float = 0.7f,
+    val blenderPickupDrag: Float = 0.85f,
+    val blenderPresets: List<BlenderPresetUi> = emptyList(),
     val loaded: Boolean = false
 )
 
@@ -121,6 +129,16 @@ data class BrushItemUi(
 data class BrushGroupUi(
     val id: String,
     val name: String
+)
+
+data class BlenderPresetUi(
+    val id: Int,
+    val name: String,
+    val description: String,
+    val defaultSize: Float,
+    val resaturation: Float,
+    val bleed: Float,
+    val pickupDrag: Float
 )
 
 data class DynamicMappingUi(
@@ -178,7 +196,13 @@ data class BrushDescriptorUi(
     val wetEdgeWidth: Float,
     val hueJitter: Float,
     val saturationJitter: Float,
-    val brightnessJitter: Float
+    val brightnessJitter: Float,
+    // v0.8 混色物理
+    val blendEnabled: Boolean = false,
+    val blendResaturation: Float = 0.35f,
+    val blendBleed: Float = 0.7f,
+    val blendPickupDrag: Float = 0.85f,
+    val blendSampleAllLayers: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("uuid", uuid)
@@ -208,6 +232,15 @@ data class BrushDescriptorUi(
         .put("hue_jitter", hueJitter.toDouble())
         .put("saturation_jitter", saturationJitter.toDouble())
         .put("brightness_jitter", brightnessJitter.toDouble())
+        .put("blend_enabled", blendEnabled)
+        .put(
+            "blend",
+            JSONObject()
+                .put("resaturation", blendResaturation.toDouble())
+                .put("bleed", blendBleed.toDouble())
+                .put("pickup_drag", blendPickupDrag.toDouble())
+                .put("sample_all_layers", blendSampleAllLayers)
+        )
 
     companion object {
         fun fromJson(json: String): BrushDescriptorUi? = try {
@@ -239,7 +272,12 @@ data class BrushDescriptorUi(
                 wetEdgeWidth = o.optDouble("wet_edge_width", 0.1).toFloat(),
                 hueJitter = o.optDouble("hue_jitter", 0.0).toFloat(),
                 saturationJitter = o.optDouble("saturation_jitter", 0.0).toFloat(),
-                brightnessJitter = o.optDouble("brightness_jitter", 0.0).toFloat()
+                brightnessJitter = o.optDouble("brightness_jitter", 0.0).toFloat(),
+                blendEnabled = o.optBoolean("blend_enabled", false),
+                blendResaturation = (o.optJSONObject("blend")?.optDouble("resaturation", 0.35) ?: 0.35).toFloat(),
+                blendBleed = (o.optJSONObject("blend")?.optDouble("bleed", 0.7) ?: 0.7).toFloat(),
+                blendPickupDrag = (o.optJSONObject("blend")?.optDouble("pickup_drag", 0.85) ?: 0.85).toFloat(),
+                blendSampleAllLayers = o.optJSONObject("blend")?.optBoolean("sample_all_layers", false) ?: false
             )
         } catch (_: Throwable) {
             null
@@ -334,6 +372,22 @@ class EngineController {
                 )
             )
         }
+        val blenderJson = o.optJSONArray("blenderPresets") ?: JSONArray()
+        val blenderPresets = ArrayList<BlenderPresetUi>(blenderJson.length())
+        for (i in 0 until blenderJson.length()) {
+            val b = blenderJson.optJSONObject(i) ?: continue
+            blenderPresets.add(
+                BlenderPresetUi(
+                    id = b.optInt("id"),
+                    name = b.optString("name"),
+                    description = b.optString("description"),
+                    defaultSize = b.optDouble("defaultSize", 56.0).toFloat(),
+                    resaturation = b.optDouble("resaturation", 0.0).toFloat(),
+                    bleed = b.optDouble("bleed", 0.7).toFloat(),
+                    pickupDrag = b.optDouble("pickupDrag", 0.85).toFloat()
+                )
+            )
+        }
         val grainObj = o.optJSONObject("brushGrain")
         return UiState(
             canvasWidth = o.optInt("canvasWidth", 2048),
@@ -396,6 +450,13 @@ class EngineController {
             brushLibraryVersion = o.optLong("brushLibraryVersion", 0L),
             brushLibraryLoadError = o.optBoolean("brushLibraryLoadError", false),
             v07Active = o.optBoolean("v07Active", false),
+            blenderPreset = o.optInt("blenderPreset", 0),
+            blenderStrength = o.optDouble("blenderStrength", 0.5).toFloat(),
+            blenderSampleAllLayers = o.optBoolean("blenderSampleAllLayers", false),
+            blenderResaturation = o.optDouble("blenderResaturation", 0.0).toFloat(),
+            blenderBleed = o.optDouble("blenderBleed", 0.7).toFloat(),
+            blenderPickupDrag = o.optDouble("blenderPickupDrag", 0.85).toFloat(),
+            blenderPresets = blenderPresets,
             loaded = true
         )
     }
@@ -432,6 +493,44 @@ class EngineController {
 
     fun setColor(argb: Int) {
         ConiPainterJNI.nativeSetBrushParams(state.activeSize, state.activeOpacity, argb or 0xFF000000.toInt())
+        refresh()
+    }
+
+    // ------------------------------------------------------------ v0.8 blenders
+
+    /** FR-801: activates one of the 6 blenders and switches to toolType 4. */
+    fun selectBlenderPreset(blenderId: Int) {
+        ConiPainterJNI.nativeSelectBlenderPreset(blenderId)
+        refresh()
+    }
+
+    /** FR-801: live toolbar 混色力度 without waiting for a snapshot. */
+    fun setBlenderStrengthLive(strength: Float) {
+        ConiPainterJNI.nativeSetBlenderStrength(strength.coerceIn(0.01f, 1f))
+    }
+
+    fun setBlenderStrength(strength: Float) {
+        setBlenderStrengthLive(strength)
+        refresh()
+    }
+
+    /** FR-802: Brush Studio 混色物理 live sliders. */
+    fun setBrushBlendParamsLive(
+        resaturation: Float,
+        bleed: Float,
+        pickupDrag: Float,
+        sampleAllLayers: Boolean
+    ) {
+        ConiPainterJNI.nativeSetBrushBlendParams(
+            resaturation.coerceIn(0f, 1f),
+            bleed.coerceIn(0f, 1f),
+            pickupDrag.coerceIn(0.5f, 0.99f),
+            sampleAllLayers
+        )
+    }
+
+    fun setBrushBlendEnabled(enabled: Boolean) {
+        ConiPainterJNI.nativeSetBrushBlendEnabled(enabled)
         refresh()
     }
 

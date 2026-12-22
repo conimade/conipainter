@@ -2,7 +2,7 @@ use crate::brush_preset::{BrushId, BrushPreset};
 
 /// Tool kinds supported by the engine. Numeric values match the Android
 /// ConiPainterJNI toolType contract: 0=BRUSH, 1=ERASER, 2=EYEDROPPER,
-/// 3=FLOOD_FILL.
+/// 3=FLOOD_FILL, 4=BLENDER.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Tool {
@@ -10,6 +10,7 @@ pub enum Tool {
     Eraser = 1,
     Eyedropper = 2,
     FloodFill = 3,
+    Blender = 4,
 }
 
 impl Tool {
@@ -18,6 +19,7 @@ impl Tool {
             1 => Tool::Eraser,
             2 => Tool::Eyedropper,
             3 => Tool::FloodFill,
+            4 => Tool::Blender,
             _ => Tool::Brush,
         }
     }
@@ -31,7 +33,9 @@ impl Tool {
     #[inline]
     pub fn default_preset(self) -> BrushPreset {
         match self {
-            Tool::Brush | Tool::Eyedropper | Tool::FloodFill => *BrushId::HardRound.preset(),
+            Tool::Brush | Tool::Eyedropper | Tool::FloodFill | Tool::Blender => {
+                *BrushId::HardRound.preset()
+            }
             Tool::Eraser => *BrushId::HardEraser.preset(),
         }
     }
