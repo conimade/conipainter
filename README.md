@@ -160,4 +160,4 @@ cargo test --manifest-path core/Cargo.toml
 - 图层上限 30、撤销步数上限 20（低内存时会进一步压缩撤销栈）。
 
 ## 许可证
-仓库暂未附带开源许可证文件；如需使用请先联系仓库所有者。
+本项目采用 [MIT License](LICENSE) 开源许可证。
