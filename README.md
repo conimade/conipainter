@@ -4,6 +4,12 @@ ConiPainter 是一款面向 Android 平板与手机的手绘/绘画应用：底�
 
 当前版本：**v1.0.1**（versionCode 11）。完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
+## 界面预览
+
+| 平板主界面：画布、工具轨、图层面板与厚涂光照 | 左侧参数点击后弹出横向拖动条 |
+| --- | --- |
+| ![平板主界面](docs/screenshots/main.png) | ![画笔大小横向拖动条](docs/screenshots/slider-popup.png) |
+
 ---
 
 ## 功能特性
