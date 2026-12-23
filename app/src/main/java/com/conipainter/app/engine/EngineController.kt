@@ -524,14 +524,14 @@ class EngineController {
     /** Live slider update without blocking on a state snapshot round-trip. */
     fun setBrushParamsLive(size: Float, opacity: Float) {
         ConiPainterJNI.nativeSetBrushParams(
-            size.coerceIn(1f, 200f),
+            size.coerceIn(1f, 300f),
             opacity.coerceIn(0f, 1f),
             state.colorArgb
         )
     }
 
     fun setActiveSize(size: Float) {
-        val clamped = size.coerceIn(1f, 200f)
+        val clamped = size.coerceIn(1f, 300f)
         ConiPainterJNI.nativeSetBrushParams(clamped, state.activeOpacity, state.colorArgb)
         refresh()
     }

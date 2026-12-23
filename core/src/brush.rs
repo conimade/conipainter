@@ -71,7 +71,7 @@ pub fn pressure_factor(pressure: f32) -> f32 {
 
 #[inline]
 pub fn diameter_for(base_size: f32, pressure: f32) -> f32 {
-    base_size.clamp(1.0, 200.0) * pressure_factor(pressure)
+    base_size.clamp(1.0, 300.0) * pressure_factor(pressure)
 }
 
 #[inline]
@@ -123,7 +123,7 @@ impl StrokeInterpolator {
         tilt_rad: f32,
         orientation_rad: f32,
     ) -> (Self, Dab) {
-        let base_size = base_size.clamp(1.0, 200.0);
+        let base_size = base_size.clamp(1.0, 300.0);
         let tilt_rad = sanitize_tilt(tilt_rad);
         let orientation_rad = sanitize_orientation(orientation_rad);
         let diameter = preset.diameter_for(base_size, p0.pressure);

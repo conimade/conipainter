@@ -245,7 +245,7 @@ fn stylus_settings_atomic_roundtrip_and_fallback() {
 fn adjust_size_step_clamps_and_scales() {
     assert!((adjust_size_by_step(10.0, 1.0) - 11.0).abs() < 1e-5);
     assert!((adjust_size_by_step(10.0, -1.0) - 9.0).abs() < 1e-5);
-    assert_eq!(adjust_size_by_step(200.0, 5.0), 200.0);
+    assert_eq!(adjust_size_by_step(300.0, 5.0), 300.0);
     assert_eq!(adjust_size_by_step(1.0, -5.0), 1.0);
     assert_eq!(adjust_size_by_step(f32::NAN, 1.0), 2.0);
     assert!((adjust_size_by_step(5.0, f32::NAN) - 5.0).abs() < 1e-5);

@@ -8,6 +8,8 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraintsScope
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -260,9 +263,11 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             .align(Alignment.CenterStart)
             .padding(start = 4.dp)
             .width(34.dp)
+            .heightIn(max = (maxHeight - 120.dp).coerceAtLeast(120.dp))
             .clip(RoundedCornerShape(17.dp))
             .background(CpColors.PanelSoft)
             .blockCanvasTouches()
+            .verticalScroll(rememberScrollState())
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
@@ -279,48 +284,38 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             maxLines = 1
         )
         Spacer(Modifier.height(2.dp))
-        VerticalParamSlider(
+        LeftParamButton(
             label = "大小",
             valueText = "${sizeShown.roundToInt()}px",
-            value = sizeShown,
-            range = 1f..200f,
-            active = ui.activeSlider == ActiveSlider.Size,
+            active = ui.sliderPopup == ActiveSlider.Size || ui.activeSlider == ActiveSlider.Size,
             accent = CpColors.Accent,
-            onDragStart = { ui.beginSlider(ActiveSlider.Size) },
-            onValueChange = { ui.dragSize(it) },
-            onDragEnd = { ui.endSlider() },
-            modifier = Modifier.width(32.dp).height(172.dp),
-            nonlinearSize = true
+            onClick = { ui.toggleSliderPopup(ActiveSlider.Size) },
+            modifier = Modifier.width(24.dp),
+            compact = true
         )
         Spacer(Modifier.height(8.dp))
         Box(Modifier.width(20.dp).height(1.dp).background(CpColors.Stroke))
         Spacer(Modifier.height(8.dp))
         if (ui.blenderActive) {
             val strength = ui.blendStrengthDisplay
-            VerticalParamSlider(
+            LeftParamButton(
                 label = "力度",
                 valueText = "${(strength * 100f).roundToInt()}%",
-                value = strength,
-                range = 0.01f..1f,
-                active = ui.activeSlider == ActiveSlider.BlendStrength,
+                active = ui.sliderPopup == ActiveSlider.BlendStrength || ui.activeSlider == ActiveSlider.BlendStrength,
                 accent = CpColors.Rose,
-                onDragStart = { ui.beginSlider(ActiveSlider.BlendStrength) },
-                onValueChange = { ui.dragBlendStrength(it) },
-                onDragEnd = { ui.endSlider() },
-                modifier = Modifier.width(32.dp).height(172.dp)
+                onClick = { ui.toggleSliderPopup(ActiveSlider.BlendStrength) },
+                modifier = Modifier.width(24.dp),
+                compact = true
             )
         } else {
-            VerticalParamSlider(
+            LeftParamButton(
                 label = "透明",
                 valueText = "${(opacityShown * 100f).roundToInt()}%",
-                value = opacityShown,
-                range = 0.01f..1f,
-                active = ui.activeSlider == ActiveSlider.Opacity,
+                active = ui.sliderPopup == ActiveSlider.Opacity || ui.activeSlider == ActiveSlider.Opacity,
                 accent = CpColors.Amber,
-                onDragStart = { ui.beginSlider(ActiveSlider.Opacity) },
-                onValueChange = { ui.dragOpacity(it) },
-                onDragEnd = { ui.endSlider() },
-                modifier = Modifier.width(32.dp).height(172.dp)
+                onClick = { ui.toggleSliderPopup(ActiveSlider.Opacity) },
+                modifier = Modifier.width(24.dp),
+                compact = true
             )
         }
     }
@@ -626,6 +621,13 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             )
         }
     }
+
+    // ------------------------------------------------ horizontal parameter popup
+    ParamSliderPopupHost(
+        ui = ui,
+        cardWidth = maxOf(maxWidth * 0.5f, 280.dp),
+        modifier = Modifier.fillMaxSize()
+    )
 
     // ------------------------------------------------ v0.9 FR-903 300 ms dry glow sweep
     WatercolorDryGlowOverlay(

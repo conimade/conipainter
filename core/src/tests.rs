@@ -38,7 +38,7 @@ fn pressure_mapping_matches_spec() {
     assert!((pressure_factor(1.0) - 1.0).abs() < 1e-6);
     assert!((pressure_factor(0.5) - 0.6).abs() < 1e-6);
     assert!((diameter_for(100.0, 0.5) - 60.0).abs() < 1e-4);
-    assert!((diameter_for(1000.0, 1.0) - 200.0).abs() < 1e-4);
+    assert!((diameter_for(1000.0, 1.0) - 300.0).abs() < 1e-4);
 }
 
 #[test]

@@ -1965,7 +1965,7 @@ impl EngineState {
             EngineCmd::SetBrushParams { size, opacity, argb } => {
                 if self.tool == Tool::Blender {
                     if size.is_finite() {
-                        self.blender_size = size.clamp(1.0, 200.0);
+                        self.blender_size = size.clamp(1.0, 300.0);
                     }
                 } else {
                     let selected = self.brushes.selected();

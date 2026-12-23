@@ -10,6 +10,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraintsScope
@@ -41,6 +44,8 @@ import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.FormatColorFill
 import androidx.compose.material.icons.rounded.FormatColorReset
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Redo
 import androidx.compose.material.icons.rounded.Refresh
@@ -77,6 +82,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.conipainter.app.engine.EngineController
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
@@ -109,6 +115,7 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
     val screenW = maxWidth.value
     val screenH = maxHeight.value
     val maxH = maxHeight
+    val sliderPopupWidth = maxOf(maxWidth * 0.5f, 280.dp)
     var exportMenuOpen by remember { mutableStateOf(false) }
 
     // Root-space positions of the docked panels, used as the starting point
@@ -166,6 +173,7 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
     ) {
         Box(Modifier.fillMaxSize()) {
             // ------------------------------------------------ left tool rail (64dp)
+            val railScroll = rememberScrollState()
             Column(
                 Modifier
                     .align(Alignment.CenterStart)
@@ -175,9 +183,22 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                     .background(CpColors.Panel)
                     .blockCanvasTouches()
                     .navigationBarsPadding()
-                    .padding(vertical = 8.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                // Explicit up/down buttons make the rail easy to scroll even
+                // though the strip itself is narrow and packed with buttons.
+                RailScrollButton(
+                    up = true,
+                    enabled = railScroll.canScrollBackward,
+                    onClick = { scope.launch { railScroll.scrollBy(-110.dp.value * density.density) } }
+                )
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(railScroll)
+                        .padding(vertical = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
                 ToolRailButton(Icons.Rounded.Brush, "笔刷库", state.tool == 0 && !ui.eyedropperMode) {
                     ui.eyedropperMode = false
                     ui.blenderPanelOpen = false
@@ -249,64 +270,47 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
 
                 val sizeShown = ui.sizeDisplay
                 val opacityShown = ui.opacityDisplay
-                VerticalParamSlider(
+                LeftParamButton(
                     label = "大小",
                     valueText = "${sizeShown.roundToInt()}px",
-                    value = sizeShown,
-                    range = 1f..200f,
-                    active = ui.activeSlider == ActiveSlider.Size,
+                    active = ui.sliderPopup == ActiveSlider.Size || ui.activeSlider == ActiveSlider.Size,
                     accent = CpColors.Accent,
-                    onDragStart = { ui.beginSlider(ActiveSlider.Size) },
-                    onValueChange = { ui.dragSize(it) },
-                    onDragEnd = { ui.endSlider() },
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    nonlinearSize = true
+                    onClick = { ui.toggleSliderPopup(ActiveSlider.Size) },
+                    modifier = Modifier.width(39.dp)
                 )
                 Spacer(Modifier.height(4.dp))
                 Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
                 Spacer(Modifier.height(4.dp))
                 if (ui.blenderActive) {
                     val strength = ui.blendStrengthDisplay
-                    VerticalParamSlider(
+                    LeftParamButton(
                         label = "力度",
                         valueText = "${(strength * 100f).roundToInt()}%",
-                        value = strength,
-                        range = 0.01f..1f,
-                        active = ui.activeSlider == ActiveSlider.BlendStrength,
+                        active = ui.sliderPopup == ActiveSlider.BlendStrength || ui.activeSlider == ActiveSlider.BlendStrength,
                         accent = CpColors.Rose,
-                        onDragStart = { ui.beginSlider(ActiveSlider.BlendStrength) },
-                        onValueChange = { ui.dragBlendStrength(it) },
-                        onDragEnd = { ui.endSlider() },
-                        modifier = Modifier.fillMaxWidth().weight(1f)
+                        onClick = { ui.toggleSliderPopup(ActiveSlider.BlendStrength) },
+                        modifier = Modifier.width(39.dp)
                     )
                 } else {
-                    VerticalParamSlider(
+                    LeftParamButton(
                         label = "透明",
                         valueText = "${(opacityShown * 100f).roundToInt()}%",
-                        value = opacityShown,
-                        range = 0.01f..1f,
-                        active = ui.activeSlider == ActiveSlider.Opacity,
+                        active = ui.sliderPopup == ActiveSlider.Opacity || ui.activeSlider == ActiveSlider.Opacity,
                         accent = CpColors.Amber,
-                        onDragStart = { ui.beginSlider(ActiveSlider.Opacity) },
-                        onValueChange = { ui.dragOpacity(it) },
-                        onDragEnd = { ui.endSlider() },
-                        modifier = Modifier.fillMaxWidth().weight(1f)
+                        onClick = { ui.toggleSliderPopup(ActiveSlider.Opacity) },
+                        modifier = Modifier.width(39.dp)
                     )
                 }
                 Spacer(Modifier.height(6.dp))
                 Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
                 Spacer(Modifier.height(6.dp))
-                VerticalParamSlider(
+                LeftParamButton(
                     label = "防抖",
                     valueText = "${(ui.stabilizerDisplay * 100f).roundToInt()}%",
-                    value = ui.stabilizerDisplay,
-                    range = 0f..1f,
-                    active = ui.stabilizerDragging,
+                    active = ui.sliderPopup == ActiveSlider.Stabilizer || ui.stabilizerDragging,
                     accent = CpColors.Rose,
-                    onDragStart = { ui.beginStabilizer() },
-                    onValueChange = { ui.dragStabilizer(it) },
-                    onDragEnd = { ui.endStabilizer() },
-                    modifier = Modifier.fillMaxWidth().weight(1f)
+                    onClick = { ui.toggleSliderPopup(ActiveSlider.Stabilizer) },
+                    modifier = Modifier.width(39.dp)
                 )
                 Spacer(Modifier.height(6.dp))
                 Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
@@ -316,6 +320,12 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                     onClick = onColorBallClick,
                     ui = ui,
                     controller = controller
+                )
+                }
+                RailScrollButton(
+                    up = false,
+                    enabled = railScroll.canScrollForward,
+                    onClick = { scope.launch { railScroll.scrollBy(110.dp.value * density.density) } }
                 )
             }
 
@@ -927,6 +937,13 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                 }
             }
 
+            // ------------------------------------------------ horizontal parameter popup
+            ParamSliderPopupHost(
+                ui = ui,
+                cardWidth = sliderPopupWidth,
+                modifier = Modifier.fillMaxSize()
+            )
+
             // ------------------------------------------------ v0.9 FR-903 300 ms dry glow sweep
             WatercolorDryGlowOverlay(
                 seq = ui.watercolorDryGlowSeq,
@@ -937,34 +954,57 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
 }
 
 @Composable
+private fun RailScrollButton(
+    up: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .height(24.dp)
+            .alpha(if (enabled) 1f else 0.25f)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            if (up) Icons.Rounded.KeyboardArrowUp else Icons.Rounded.KeyboardArrowDown,
+            contentDescription = if (up) "向上滚动工具栏" else "向下滚动工具栏",
+            tint = CpColors.TextSecondary,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
+@Composable
 private fun ToolRailButton(
     icon: ImageVector,
     label: String,
     selected: Boolean,
     onClick: () -> Unit
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(9.dp)
     Column(
         Modifier
-            .width(52.dp)
+            .width(39.dp)
             .clip(shape)
             .background(if (selected) CpColors.AccentDim else Color(0x0FFFFFFF))
-            .border(1.dp, if (selected) CpColors.Accent.copy(alpha = 0.65f) else Color.Transparent, shape)
+            .border(0.75.dp, if (selected) CpColors.Accent.copy(alpha = 0.65f) else Color.Transparent, shape)
             .clickable(onClick = onClick)
-            .padding(vertical = 6.dp),
+            .padding(vertical = 4.5.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Icon(
             icon,
             contentDescription = label,
             tint = if (selected) CpColors.Accent else CpColors.TextSecondary,
-            modifier = Modifier.size(20.dp)
+            modifier = Modifier.size(15.dp)
         )
-        Spacer(Modifier.height(2.dp))
+        Spacer(Modifier.height(1.5.dp))
         Text(
             label,
             color = if (selected) Color(0xFFCCFBF1) else CpColors.TextSecondary,
-            fontSize = 11.sp,
+            fontSize = 8.25.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1
         )

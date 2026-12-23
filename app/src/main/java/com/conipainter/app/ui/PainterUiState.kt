@@ -15,8 +15,9 @@ import com.conipainter.app.engine.EngineController
 import com.conipainter.app.engine.GalleryExport
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 
-enum class ActiveSlider { None, Size, Opacity, BlendStrength }
+enum class ActiveSlider { None, Size, Opacity, BlendStrength, Stabilizer }
 
 /**
  * Transient UI state shared by the compact (phone) and expanded (tablet)
@@ -37,6 +38,9 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
     }
 
     var activeSlider by mutableStateOf(ActiveSlider.None)
+        private set
+    /** Left-rail parameter whose horizontal drag popup is currently open. */
+    var sliderPopup by mutableStateOf(ActiveSlider.None)
         private set
     private var liveSize by mutableFloatStateOf(24f)
     private var liveOpacity by mutableFloatStateOf(1f)
@@ -146,6 +150,7 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
     fun toggleFullscreen() {
         fullscreen = !fullscreen
         if (fullscreen) {
+            closeSliderPopup()
             colorPopupOpen = false
             colorFloating = false
             stylusSettingsOpen = false
@@ -286,6 +291,22 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
     val stabilizerDisplay: Float
         get() = if (stabilizerDragging) liveStabilizer else controller.state.stabilizerLevel
 
+    fun toggleSliderPopup(kind: ActiveSlider) {
+        if (sliderPopup == kind) {
+            closeSliderPopup()
+            return
+        }
+        if (activeSlider != ActiveSlider.None) endSlider()
+        if (stabilizerDragging) endStabilizer()
+        sliderPopup = kind
+    }
+
+    fun closeSliderPopup() {
+        if (activeSlider != ActiveSlider.None) endSlider()
+        if (stabilizerDragging) endStabilizer()
+        sliderPopup = ActiveSlider.None
+    }
+
     fun beginSlider(kind: ActiveSlider) {
         val st = controller.state
         liveSize = st.activeSize
@@ -296,13 +317,16 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
 
     fun dragSize(v: Float) {
         if (activeSlider != ActiveSlider.Size) return
-        liveSize = v.coerceIn(1f, 200f)
+        // Quantize to whole pixels (1px step) across the 1..300px range.
+        liveSize = v.coerceIn(1f, 300f).roundToInt().coerceIn(1, 300).toFloat()
         controller.setBrushParamsLive(liveSize, liveOpacity)
     }
 
     fun dragOpacity(v: Float) {
         if (activeSlider != ActiveSlider.Opacity) return
-        liveOpacity = v.coerceIn(0.01f, 1f)
+        // Quantize to whole percentages (1% step) across the 1..100% range.
+        val pct = (v.coerceIn(0.01f, 1f) * 100f).roundToInt().coerceIn(1, 100)
+        liveOpacity = pct / 100f
         controller.setBrushParamsLive(liveSize, liveOpacity)
     }
 
@@ -325,7 +349,9 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
 
     fun dragStabilizer(v: Float) {
         if (!stabilizerDragging) return
-        liveStabilizer = v.coerceIn(0f, 1f)
+        // Quantize to whole percentages (1% step) across 0..100%.
+        val pct = (v.coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
+        liveStabilizer = pct / 100f
         controller.setStabilizerLevelLive(liveStabilizer)
     }
 
@@ -507,12 +533,12 @@ class PainterUiState(val controller: EngineController, val compact: Boolean) {
 /** Non-linear size slider mappings (mirror of Rust brush_preset helpers). */
 fun sizeSliderTToSize(t: Float): Float {
     val tc = if (t.isFinite()) t.coerceIn(0f, 1f) else 0f
-    return if (tc <= 0.5f) 1f + (tc / 0.5f) * 29f else 30f + ((tc - 0.5f) / 0.5f) * 170f
+    return if (tc <= 0.5f) 1f + (tc / 0.5f) * 29f else 30f + ((tc - 0.5f) / 0.5f) * 270f
 }
 
 fun sizeToSliderT(size: Float): Float {
-    val s = if (size.isFinite()) size.coerceIn(1f, 200f) else 1f
-    return if (s <= 30f) ((s - 1f) / 29f) * 0.5f else 0.5f + ((s - 30f) / 170f) * 0.5f
+    val s = if (size.isFinite()) size.coerceIn(1f, 300f) else 1f
+    return if (s <= 30f) ((s - 1f) / 29f) * 0.5f else 0.5f + ((s - 30f) / 270f) * 0.5f
 }
 
 /**

@@ -88,12 +88,12 @@ fn brush_presets_match_spec_matrix_and_registry_memory() {
     assert_eq!(reg.params(BrushId::Pencil2B), (8.0, 0.85));
     assert_eq!(reg.params(BrushId::GPen), (33.0, 0.9));
 
-    // Non-linear slider: 0..50% -> 1..30px, 50..100% -> 30..200px.
+    // Non-linear slider: 0..50% -> 1..30px, 50..100% -> 30..300px.
     assert!((slider_t_to_size(0.0) - 1.0).abs() < 1e-4);
     assert!((slider_t_to_size(0.5) - 30.0).abs() < 1e-4);
     assert!((slider_t_to_size(0.25) - 15.5).abs() < 1e-3);
-    assert!((slider_t_to_size(1.0) - 200.0).abs() < 1e-3);
-    for size in [1.0f32, 10.0, 30.0, 75.0, 200.0] {
+    assert!((slider_t_to_size(1.0) - 300.0).abs() < 1e-3);
+    for size in [1.0f32, 10.0, 30.0, 75.0, 300.0] {
         let t = size_to_slider_t(size);
         assert!((slider_t_to_size(t) - size).abs() < 0.15, "size {}", size);
     }

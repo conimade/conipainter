@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -104,6 +105,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.conipainter.app.engine.BrushPresetUi
@@ -169,17 +171,56 @@ fun BrushPreviewRing(sizePx: Float, effScale: Float, modifier: Modifier = Modifi
 }
 
 /**
- * Slim vertical parameter slider used on the left edge (compact, 28-34dp
- * column) and in the expanded tablet toolbar. Touch anywhere on the track to
- * jump the value; drag vertically to adjust live.
+ * Compact left-rail parameter button. Tapping opens the horizontal drag
+ * popup instead of adjusting with a vertical slider.
  */
 @Composable
-fun VerticalParamSlider(
+fun LeftParamButton(
     label: String,
     valueText: String,
+    active: Boolean,
+    accent: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
+) {
+    val shape = RoundedCornerShape(7.5.dp)
+    Column(
+        modifier
+            .clip(shape)
+            .background(if (active) CpColors.AccentDim else Color(0x12FFFFFF))
+            .border(0.75.dp, if (active) accent.copy(alpha = 0.65f) else Color.Transparent, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 2.dp, vertical = if (compact) 3.75.dp else 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            label,
+            color = if (active) accent else CpColors.TextSecondary,
+            fontSize = if (compact) 7.5.sp else 8.25.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
+        Spacer(Modifier.height(1.5.dp))
+        Text(
+            valueText,
+            color = if (active) accent else CpColors.TextPrimary,
+            fontSize = if (compact) 6.75.sp else 7.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * Horizontal drag slider shown when a left-rail parameter is tapped. The
+ * caller supplies a card width of at least 35% of the screen width so finger
+ * drags resolve fine 1px / 1% steps comfortably.
+ */
+@Composable
+private fun HorizontalParamSlider(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
-    active: Boolean,
     accent: Color,
     onDragStart: () -> Unit,
     onValueChange: (Float) -> Unit,
@@ -192,80 +233,198 @@ fun VerticalParamSlider(
     val currentOnStart by rememberUpdatedState(onDragStart)
     val currentOnChange by rememberUpdatedState(onValueChange)
     val currentOnEnd by rememberUpdatedState(onDragEnd)
+    val currentValue by rememberUpdatedState(value)
 
-    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(
-            label,
-            color = if (active) accent else CpColors.TextSecondary,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1
-        )
-        Text(
-            valueText,
-            color = if (active) accent else CpColors.TextMuted,
-            fontSize = 9.sp,
-            maxLines = 1
-        )
-        Spacer(Modifier.height(2.dp))
-        Box(
-            Modifier
-                .weight(1f)
-                .fillMaxWidth()
+    Canvas(
+            modifier
+                .height(48.dp)
                 .pointerInput(minV, maxV, nonlinearSize) {
-                    val pad = 12.dp.toPx()
-                    fun valueAtY(y: Float): Float {
-                        val usable = (size.height - 2f * pad).coerceAtLeast(1f)
-                        val t = (1f - (y - pad) / usable).coerceIn(0f, 1f)
+                    val pad = 18.dp.toPx()
+                    fun valueAtX(x: Float): Float {
+                        val usable = (size.width - 2f * pad).coerceAtLeast(1f)
+                        val t = ((x - pad) / usable).coerceIn(0f, 1f)
                         return if (nonlinearSize) sizeSliderTToSize(t) else minV + t * (maxV - minV)
                     }
-                    // Track anywhere on the rail: touching jumps the value and
-                    // dragging adjusts live. A plain custom drag is used (instead
-                    // of detectDragGestures) so an ancestor that swallows stray
-                    // canvas touches cannot cancel slop detection.
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         currentOnStart()
-                        currentOnChange(valueAtY(down.position.y))
+                        currentOnChange(valueAtX(down.position.x))
                         down.consume()
                         drag(down.id) { change ->
-                            currentOnChange(valueAtY(change.position.y))
+                            currentOnChange(valueAtX(change.position.x))
                             change.consume()
                         }
                         currentOnEnd()
                     }
                 }
         ) {
-            Canvas(Modifier.fillMaxSize()) {
-                val cx = size.width * 0.5f
-                val pad = 12.dp.toPx()
-                val top = pad
-                val bottom = size.height - pad
-                val t = if (nonlinearSize) {
-                    sizeToSliderT(value)
-                } else {
-                    ((value - minV) / (maxV - minV).coerceAtLeast(1e-6f)).coerceIn(0f, 1f)
+            val pad = 18.dp.toPx()
+            val left = pad
+            val right = size.width - pad
+            val cy = size.height * 0.5f
+            val t = if (nonlinearSize) {
+                sizeToSliderT(currentValue)
+            } else {
+                ((currentValue - minV) / (maxV - minV).coerceAtLeast(1e-6f)).coerceIn(0f, 1f)
+            }
+            val thumbX = left + t * (right - left)
+            drawLine(
+                color = Color(0x33FFFFFF),
+                start = Offset(left, cy),
+                end = Offset(right, cy),
+                strokeWidth = 6.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            drawLine(
+                color = accent.copy(alpha = 0.85f),
+                start = Offset(left, cy),
+                end = Offset(thumbX, cy),
+                strokeWidth = 6.dp.toPx(),
+                cap = StrokeCap.Round
+            )
+            drawCircle(Color(0xFF0C0E12), radius = 12.dp.toPx(), center = Offset(thumbX, cy))
+            drawCircle(accent, radius = 8.dp.toPx(), center = Offset(thumbX, cy))
+            drawCircle(Color(0xFF0C0E12), radius = 3.dp.toPx(), center = Offset(thumbX, cy))
+    }
+}
+
+/**
+ * Modal horizontal-slider popup shared by compact and tablet layouts. Shown
+ * after tapping 大小 / 透明 / 力度 / 防抖 on the left rail; dims the rest of
+ * the UI and closes on outside tap or the X button.
+ */
+@Composable
+fun ParamSliderPopupHost(
+    ui: PainterUiState,
+    cardWidth: Dp,
+    modifier: Modifier = Modifier
+) {
+    val target = ui.sliderPopup
+    if (target == ActiveSlider.None) return
+
+    val label = when (target) {
+        ActiveSlider.Size -> "画笔大小"
+        ActiveSlider.Opacity -> "透明度"
+        ActiveSlider.BlendStrength -> "混色力度"
+        ActiveSlider.Stabilizer -> "防抖"
+        ActiveSlider.None -> ""
+    }
+    val valueText = when (target) {
+        ActiveSlider.Size -> "${ui.sizeDisplay.roundToInt()}px"
+        ActiveSlider.Opacity -> "${(ui.opacityDisplay * 100f).roundToInt()}%"
+        ActiveSlider.BlendStrength -> "${(ui.blendStrengthDisplay * 100f).roundToInt()}%"
+        ActiveSlider.Stabilizer -> "${(ui.stabilizerDisplay * 100f).roundToInt()}%"
+        ActiveSlider.None -> ""
+    }
+    val value = when (target) {
+        ActiveSlider.Size -> ui.sizeDisplay
+        ActiveSlider.Opacity -> ui.opacityDisplay
+        ActiveSlider.BlendStrength -> ui.blendStrengthDisplay
+        ActiveSlider.Stabilizer -> ui.stabilizerDisplay
+        ActiveSlider.None -> 0f
+    }
+    val range = when (target) {
+        ActiveSlider.Size -> 1f..300f
+        ActiveSlider.Opacity -> 0.01f..1f
+        ActiveSlider.BlendStrength -> 0.01f..1f
+        ActiveSlider.Stabilizer -> 0f..1f
+        ActiveSlider.None -> 0f..1f
+    }
+    val accent = when (target) {
+        ActiveSlider.Size -> CpColors.Accent
+        ActiveSlider.Opacity -> CpColors.Amber
+        ActiveSlider.BlendStrength -> CpColors.Rose
+        ActiveSlider.Stabilizer -> CpColors.Rose
+        ActiveSlider.None -> CpColors.Accent
+    }
+
+    Box(modifier.fillMaxSize().blockCanvasTouches()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color(0x66000000))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) { ui.closeSliderPopup() }
+        )
+        Surface(
+            modifier = Modifier
+                .align(Alignment.Center)
+                .width(cardWidth)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {},
+            shape = RoundedCornerShape(18.dp),
+            color = CpColors.PanelElevated,
+            border = BorderStroke(1.dp, CpColors.Stroke),
+            shadowElevation = 20.dp
+        ) {
+            Column(Modifier.padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 10.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        label,
+                        color = CpColors.TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        valueText,
+                        color = accent,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    IconButton(
+                        onClick = { ui.closeSliderPopup() },
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "关闭调节",
+                            tint = CpColors.TextSecondary,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
                 }
-                val thumbY = bottom - t * (bottom - top)
-                drawLine(
-                    color = Color(0x33FFFFFF),
-                    start = Offset(cx, top),
-                    end = Offset(cx, bottom),
-                    strokeWidth = 4.dp.toPx(),
-                    cap = StrokeCap.Round
+                HorizontalParamSlider(
+                    value = value,
+                    range = range,
+                    accent = accent,
+                    onDragStart = {
+                        when (target) {
+                            ActiveSlider.Size -> ui.beginSlider(ActiveSlider.Size)
+                            ActiveSlider.Opacity -> ui.beginSlider(ActiveSlider.Opacity)
+                            ActiveSlider.BlendStrength -> ui.beginSlider(ActiveSlider.BlendStrength)
+                            ActiveSlider.Stabilizer -> ui.beginStabilizer()
+                            ActiveSlider.None -> Unit
+                        }
+                    },
+                    onValueChange = { v ->
+                        when (target) {
+                            ActiveSlider.Size -> ui.dragSize(v)
+                            ActiveSlider.Opacity -> ui.dragOpacity(v)
+                            ActiveSlider.BlendStrength -> ui.dragBlendStrength(v)
+                            ActiveSlider.Stabilizer -> ui.dragStabilizer(v)
+                            ActiveSlider.None -> Unit
+                        }
+                    },
+                    onDragEnd = {
+                        when (target) {
+                            ActiveSlider.Size,
+                            ActiveSlider.Opacity,
+                            ActiveSlider.BlendStrength -> ui.endSlider()
+                            ActiveSlider.Stabilizer -> ui.endStabilizer()
+                            ActiveSlider.None -> Unit
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    nonlinearSize = target == ActiveSlider.Size
                 )
-                drawLine(
-                    color = accent.copy(alpha = 0.85f),
-                    start = Offset(cx, thumbY),
-                    end = Offset(cx, bottom),
-                    strokeWidth = 4.dp.toPx(),
-                    cap = StrokeCap.Round
-                )
-                drawCircle(Color(0xFF0C0E12), radius = 8.5.dp.toPx(), center = Offset(cx, thumbY))
-                drawCircle(if (active) accent else Color(0xFFF1F3F5), radius = 6.dp.toPx(), center = Offset(cx, thumbY))
-                if (active) {
-                    drawCircle(Color(0xFF0C0E12), radius = 2.4.dp.toPx(), center = Offset(cx, thumbY))
-                }
             }
         }
     }

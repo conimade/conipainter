@@ -101,7 +101,7 @@ impl BrushPreset {
 
     #[inline]
     pub fn diameter_for(&self, base_size: f32, pressure: f32) -> f32 {
-        base_size.clamp(1.0, 200.0) * self.pressure_factor(pressure)
+        base_size.clamp(1.0, 300.0) * self.pressure_factor(pressure)
     }
 
     #[inline]
@@ -244,35 +244,35 @@ impl BrushId {
 }
 
 /// Non-linear size-slider mapping (FR-302): 0%..50% travel maps to 1..30 px,
-/// 50%..100% travel maps to 30..200 px.
+/// 50%..100% travel maps to 30..300 px.
 #[inline]
 pub fn slider_t_to_size(t: f32) -> f32 {
     let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     if t <= 0.5 {
         1.0 + (t / 0.5) * 29.0
     } else {
-        30.0 + ((t - 0.5) / 0.5) * 170.0
+        30.0 + ((t - 0.5) / 0.5) * 270.0
     }
 }
 
 #[inline]
 pub fn size_to_slider_t(size: f32) -> f32 {
-    let s = if size.is_finite() { size.clamp(1.0, 200.0) } else { 1.0 };
+    let s = if size.is_finite() { size.clamp(1.0, 300.0) } else { 1.0 };
     if s <= 30.0 {
         ((s - 1.0) / 29.0) * 0.5
     } else {
-        0.5 + ((s - 30.0) / 170.0) * 0.5
+        0.5 + ((s - 30.0) / 270.0) * 0.5
     }
 }
 
 /// v0.5 keyboard [ / ] shortcut: increments brush size by 10% per step
-/// (at least 1 px) and clamps to the valid 1..200 px brush range.
+/// (at least 1 px) and clamps to the valid 1..300 px brush range.
 #[inline]
 pub fn adjust_size_by_step(size: f32, delta_step: f32) -> f32 {
-    let s = if size.is_finite() { size.clamp(1.0, 200.0) } else { 1.0 };
+    let s = if size.is_finite() { size.clamp(1.0, 300.0) } else { 1.0 };
     let delta = if delta_step.is_finite() { delta_step } else { 0.0 };
     let step = (s * 0.10).max(1.0);
-    (s + step * delta).clamp(1.0, 200.0)
+    (s + step * delta).clamp(1.0, 300.0)
 }
 
 /// Per-brush memory of user-adjusted (size, opacity) plus the current
@@ -375,7 +375,7 @@ impl BrushPresetRegistry {
         let mut reg = Self::new();
         for (i, preset) in PRESETS.iter().enumerate() {
             let s = data.sizes[i];
-            reg.sizes[i] = if s.is_finite() { s.clamp(1.0, 200.0) } else { preset.default_size };
+            reg.sizes[i] = if s.is_finite() { s.clamp(1.0, 300.0) } else { preset.default_size };
             let o = data.opacities[i];
             reg.opacities[i] = if o.is_finite() { o.clamp(0.0, 1.0) } else { preset.default_opacity };
             reg.grains[i] = data.grains[i].sanitized();
@@ -446,7 +446,7 @@ impl BrushPresetRegistry {
 
     pub fn set_params(&mut self, id: BrushId, size: f32, opacity: f32) {
         if size.is_finite() {
-            self.sizes[id.index()] = size.clamp(1.0, 200.0);
+            self.sizes[id.index()] = size.clamp(1.0, 300.0);
         }
         if opacity.is_finite() {
             self.opacities[id.index()] = opacity.clamp(0.0, 1.0);
