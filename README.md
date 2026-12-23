@@ -2,7 +2,7 @@
 
 ConiPainter 是一款面向 Android 平板与手机的手绘/绘画应用：底层为高性能 **Rust 核心引擎**（稀疏瓦片存储、EGL/OpenGL ES 3.2 渲染、JNI 桥接），上层为 **Jetpack Compose** 原生界面，支持手机底部抽屉与平板常驻右侧面板两套布局。
 
-当前版本：**v1.0.1**（versionCode 11）。完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本：**v1.0.2**（versionCode 12）。完整版本记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 界面预览
 

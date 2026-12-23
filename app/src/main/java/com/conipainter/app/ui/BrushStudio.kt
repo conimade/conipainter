@@ -1328,7 +1328,7 @@ private fun BrushStudioContent(
                     .background(Color(0x14000000))
                     .padding(vertical = 4.dp)
             ) {
-                val tabs = listOf("笔尖", "路径", "动态", "纸纹", "湿边", "色彩", "混色")
+                val tabs = listOf("笔尖", "路径", "动态", "纸纹", "湿边", "色彩", "混色", "柳叶")
                 tabs.forEachIndexed { idx, name ->
                     val sel = selectedTab == idx
                     Box(
@@ -1381,7 +1381,8 @@ private fun BrushStudioContent(
                     3 -> GrainTab(d, onChange = { descriptor = it })
                     4 -> WetEdgeTab(d, onChange = { descriptor = it })
                     5 -> ColorTab(d, onChange = { descriptor = it })
-                    else -> BlendTab(d, onChange = { descriptor = it })
+                    6 -> BlendTab(d, onChange = { descriptor = it })
+                    else -> WillowTab(d, onChange = { descriptor = it })
                 }
             }
         }
@@ -1664,6 +1665,102 @@ private fun BlendTab(d: BrushDescriptorUi, onChange: (BrushDescriptorUi) -> Unit
     }
     Text(
         "当前图层为空白时请开启此项，否则没有颜料可混（上方试画板会保持干净）。",
+        color = CpColors.TextMuted,
+        fontSize = 9.sp
+    )
+}
+
+/**
+ * v1.0.2 FR-WL02/FR-WL03 柳叶笔 (Willow Leaf / lasso fill) tab.
+ * 模式 A = 手势闭合套索轮廓填充；模式 B = 压感脊线“尖-宽-尖”柳叶包络填充。
+ * 参数随笔刷描述符写入 brush_library.json 与 .conibrush 包。
+ */
+@Composable
+private fun WillowTab(d: BrushDescriptorUi, onChange: (BrushDescriptorUi) -> Unit) {
+    val w = d.willow
+    StudioSection("柳叶笔 / 套索填充")
+    StudioSwitchRow("启用柳叶笔（闭合区域填充）", w.enabled) {
+        onChange(d.copy(willow = w.copy(enabled = it)))
+    }
+    Text(
+        if (d.isEraser) {
+            "柳叶橡皮：抬起时对闭合区域执行透明擦除（Destination Out）。"
+        } else {
+            "落笔实时预览闭合区域；抬手时以 4×SSAA 抗锯齿一次性烘焙到当前图层（单步撤销）。"
+        },
+        color = CpColors.TextMuted,
+        fontSize = 9.sp,
+        modifier = Modifier.padding(bottom = 4.dp)
+    )
+    StudioSection("填充模式")
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        StudioSmallButton(
+            "模式 A · 套索轮廓",
+            selected = w.fillMode == 0,
+            onClick = { onChange(d.copy(willow = w.copy(fillMode = 0))) }
+        )
+        StudioSmallButton(
+            "模式 B · 压感柳叶",
+            selected = w.fillMode == 1,
+            onClick = { onChange(d.copy(willow = w.copy(fillMode = 1))) }
+        )
+    }
+    Text(
+        if (w.fillMode == 0) {
+            "模式 A：沿手势轨迹自动闭合为多边形，直接填充内部。"
+        } else {
+            "模式 B：以手势为脊线，按压感生成“尖-宽-尖”对称/非对称柳叶包络。"
+        },
+        color = CpColors.TextMuted,
+        fontSize = 9.sp,
+        modifier = Modifier.padding(bottom = 4.dp)
+    )
+    StudioSection("环绕规则")
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        StudioSmallButton(
+            "NonZero",
+            selected = w.windingRule == 0,
+            onClick = { onChange(d.copy(willow = w.copy(windingRule = 0))) }
+        )
+        StudioSmallButton(
+            "EvenOdd",
+            selected = w.windingRule == 1,
+            onClick = { onChange(d.copy(willow = w.copy(windingRule = 1))) }
+        )
+    }
+    StudioSection("轮廓与边缘")
+    StudioSlider(
+        "最大笔宽",
+        w.maxWidthPx,
+        1f..300f,
+        w.maxWidthPx.roundToInt().toString() + "px"
+    ) { onChange(d.copy(willow = w.copy(maxWidthPx = it))) }
+    StudioSlider(
+        "锥度锐度",
+        w.taperSharpness,
+        0f..1f,
+        (w.taperSharpness * 100f).roundToInt().toString() + "%"
+    ) { onChange(d.copy(willow = w.copy(taperSharpness = it))) }
+    StudioSlider(
+        "轮廓平滑",
+        w.contourSmooth,
+        0f..1f,
+        (w.contourSmooth * 100f).roundToInt().toString() + "%"
+    ) { onChange(d.copy(willow = w.copy(contourSmooth = it))) }
+    StudioSlider(
+        "边缘羽化",
+        w.edgeFeatherPx,
+        0f..20f,
+        String.format("%.1fpx", w.edgeFeatherPx)
+    ) { onChange(d.copy(willow = w.copy(edgeFeatherPx = it))) }
+    Text(
+        "边缘羽化为 0 时保持 4×SSAA 锐利抗锯齿边；抬起位移小于 3px 的轻触自动丢弃。",
         color = CpColors.TextMuted,
         fontSize = 9.sp
     )

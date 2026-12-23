@@ -618,6 +618,7 @@ pub fn blender_descriptor(
         blend_enabled: true,
         blend: params,
         impasto_depth: 0.0,
+        willow: Default::default(),
     }
 }
 

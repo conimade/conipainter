@@ -133,6 +133,15 @@ data class UiState(
     val impastoLightAzimuthDeg: Float = 135f,
     val impastoLightElevationDeg: Float = 55f,
     val impastoUndoSpillEnabled: Boolean = false,
+    // v1.0.2 FR-WL02/FR-WL03 Willow Leaf (lasso fill) state
+    val willowEnabled: Boolean = false,
+    val willowFillMode: Int = 0,
+    val willowWindingRule: Int = 0,
+    val willowMaxWidthPx: Float = 48f,
+    val willowTaperSharpness: Float = 0.60f,
+    val willowContourSmooth: Float = 0.50f,
+    val willowEdgeFeatherPx: Float = 0f,
+    val willowIsEraser: Boolean = false,
     val loaded: Boolean = false
 )
 
@@ -151,7 +160,9 @@ data class BrushItemUi(
     val isModified: Boolean,
     val groupId: String?,
     val defaultSize: Float,
-    val thumbnailPngBase64: String
+    val thumbnailPngBase64: String,
+    /** v1.0.2 FR-WL03: true when this preset is a Willow Leaf (lasso fill) brush. */
+    val willowEnabled: Boolean = false
 )
 
 data class BrushGroupUi(
@@ -197,6 +208,41 @@ data class DynamicMappingUi(
     }
 }
 
+/** v1.0.2 FR-WL03: Willow Leaf (lasso fill) exclusive descriptor parameters. */
+data class WillowBrushSettingsUi(
+    val enabled: Boolean = false,
+    val fillMode: Int = 0,
+    val windingRule: Int = 0,
+    val maxWidthPx: Float = 48f,
+    val taperSharpness: Float = 0.60f,
+    val contourSmooth: Float = 0.50f,
+    val edgeFeatherPx: Float = 0f
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put("enabled", enabled)
+        .put("fill_mode", fillMode.coerceIn(0, 1))
+        .put("winding_rule", windingRule.coerceIn(0, 1))
+        .put("max_width_px", maxWidthPx.coerceIn(1f, 300f).toDouble())
+        .put("taper_sharpness", taperSharpness.coerceIn(0f, 1f).toDouble())
+        .put("contour_smooth", contourSmooth.coerceIn(0f, 1f).toDouble())
+        .put("edge_feather_px", edgeFeatherPx.coerceIn(0f, 20f).toDouble())
+
+    companion object {
+        fun from(o: JSONObject?): WillowBrushSettingsUi {
+            if (o == null) return WillowBrushSettingsUi()
+            return WillowBrushSettingsUi(
+                enabled = o.optBoolean("enabled", false),
+                fillMode = o.optInt("fill_mode", 0).coerceIn(0, 1),
+                windingRule = o.optInt("winding_rule", 0).coerceIn(0, 1),
+                maxWidthPx = o.optDouble("max_width_px", 48.0).toFloat().coerceIn(1f, 300f),
+                taperSharpness = o.optDouble("taper_sharpness", 0.60).toFloat().coerceIn(0f, 1f),
+                contourSmooth = o.optDouble("contour_smooth", 0.50).toFloat().coerceIn(0f, 1f),
+                edgeFeatherPx = o.optDouble("edge_feather_px", 0.0).toFloat().coerceIn(0f, 20f)
+            )
+        }
+    }
+}
+
 data class BrushDescriptorUi(
     val uuid: String,
     val name: String,
@@ -230,7 +276,9 @@ data class BrushDescriptorUi(
     val blendResaturation: Float = 0.35f,
     val blendBleed: Float = 0.7f,
     val blendPickupDrag: Float = 0.85f,
-    val blendSampleAllLayers: Boolean = false
+    val blendSampleAllLayers: Boolean = false,
+    // v1.0.2 柳叶笔 (lasso fill)
+    val willow: WillowBrushSettingsUi = WillowBrushSettingsUi()
 ) {
     fun toJson(): JSONObject = JSONObject()
         .put("uuid", uuid)
@@ -269,6 +317,7 @@ data class BrushDescriptorUi(
                 .put("pickup_drag", blendPickupDrag.toDouble())
                 .put("sample_all_layers", blendSampleAllLayers)
         )
+        .put("willow", willow.toJson())
 
     companion object {
         fun fromJson(json: String): BrushDescriptorUi? = try {
@@ -305,7 +354,8 @@ data class BrushDescriptorUi(
                 blendResaturation = (o.optJSONObject("blend")?.optDouble("resaturation", 0.35) ?: 0.35).toFloat(),
                 blendBleed = (o.optJSONObject("blend")?.optDouble("bleed", 0.7) ?: 0.7).toFloat(),
                 blendPickupDrag = (o.optJSONObject("blend")?.optDouble("pickup_drag", 0.85) ?: 0.85).toFloat(),
-                blendSampleAllLayers = o.optJSONObject("blend")?.optBoolean("sample_all_layers", false) ?: false
+                blendSampleAllLayers = o.optJSONObject("blend")?.optBoolean("sample_all_layers", false) ?: false,
+                willow = WillowBrushSettingsUi.from(o.optJSONObject("willow"))
             )
         } catch (_: Throwable) {
             null
@@ -508,6 +558,14 @@ class EngineController {
             impastoLightAzimuthDeg = o.optDouble("impastoLightAzimuthDeg", 135.0).toFloat(),
             impastoLightElevationDeg = o.optDouble("impastoLightElevationDeg", 55.0).toFloat(),
             impastoUndoSpillEnabled = o.optBoolean("impastoUndoSpillEnabled", false),
+            willowEnabled = o.optBoolean("willowEnabled", false),
+            willowFillMode = o.optInt("willowFillMode", 0).coerceIn(0, 1),
+            willowWindingRule = o.optInt("willowWindingRule", 0).coerceIn(0, 1),
+            willowMaxWidthPx = o.optDouble("willowMaxWidthPx", 48.0).toFloat().coerceIn(1f, 300f),
+            willowTaperSharpness = o.optDouble("willowTaperSharpness", 0.60).toFloat().coerceIn(0f, 1f),
+            willowContourSmooth = o.optDouble("willowContourSmooth", 0.50).toFloat().coerceIn(0f, 1f),
+            willowEdgeFeatherPx = o.optDouble("willowEdgeFeatherPx", 0.0).toFloat().coerceIn(0f, 20f),
+            willowIsEraser = o.optBoolean("willowIsEraser", false),
             loaded = true
         )
     }
@@ -1083,6 +1141,49 @@ class EngineController {
         refresh()
     }
 
+    /** v1.0.2 FR-WL02/FR-WL03: live Willow Leaf (lasso fill) exclusive params. */
+    fun setWillowBrushParamsLive(
+        enabled: Boolean,
+        fillMode: Int,
+        windingRule: Int,
+        maxWidthPx: Float,
+        taperSharpness: Float,
+        contourSmooth: Float,
+        edgeFeatherPx: Float,
+        isEraser: Boolean
+    ) {
+        try {
+            ConiPainterJNI.nativeSetWillowBrushParams(
+                enabled,
+                fillMode.coerceIn(0, 1),
+                windingRule.coerceIn(0, 1),
+                maxWidthPx.coerceIn(1f, 300f),
+                taperSharpness.coerceIn(0f, 1f),
+                contourSmooth.coerceIn(0f, 1f),
+                edgeFeatherPx.coerceIn(0f, 20f),
+                isEraser
+            )
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun setWillowBrushParams(
+        enabled: Boolean,
+        fillMode: Int,
+        windingRule: Int,
+        maxWidthPx: Float,
+        taperSharpness: Float,
+        contourSmooth: Float,
+        edgeFeatherPx: Float,
+        isEraser: Boolean
+    ) {
+        setWillowBrushParamsLive(
+            enabled, fillMode, windingRule, maxWidthPx,
+            taperSharpness, contourSmooth, edgeFeatherPx, isEraser
+        )
+        refresh()
+    }
+
     fun setBrushGrainParamsLive(enabled: Boolean, penetration: Float, pressureWeight: Float) {
         try {
             ConiPainterJNI.nativeSetBrushGrainParams(
@@ -1165,7 +1266,8 @@ class EngineController {
                                 isModified = o.optBoolean("isModified", false),
                                 groupId = if (o.isNull("groupId")) null else o.optString("groupId").takeIf { it.isNotBlank() },
                                 defaultSize = o.optDouble("defaultSize", 12.0).toFloat(),
-                                thumbnailPngBase64 = o.optString("thumbnailPngBase64", "")
+                                thumbnailPngBase64 = o.optString("thumbnailPngBase64", ""),
+                                willowEnabled = o.optBoolean("willowEnabled", false)
                             )
                         )
                     }

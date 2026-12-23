@@ -4,6 +4,7 @@ use crate::paper::texture_for;
 use crate::stylus::{HoverCursor, PredictedOverlay};
 use crate::tile::{TileCoord, TILE_SIZE, TILE_SIZE_I32};
 use crate::viewport::Viewport;
+use crate::willow_brush::WillowPreview;
 use glow::HasContext;
 use khronos_egl as egl;
 use std::collections::{HashMap, HashSet};
@@ -726,6 +727,9 @@ pub struct Renderer {
     gpu_tiles: HashMap<(u32, TileCoord), GpuTile>,
     /// FR-1001 GL_R16F height tile cache, keyed by layer + tile coord.
     gpu_heights: HashMap<(u32, TileCoord), GpuHeightTile>,
+    /// v1.0.2 FR-WL01 live Willow Leaf preview texture + last uploaded key.
+    willow_preview_tex: Option<glow::Texture>,
+    willow_preview_key: Option<(u64, u32, u32)>,
     surface_w: i32,
     surface_h: i32,
     pub frame_count: u64,
@@ -903,6 +907,8 @@ impl Renderer {
                 vbo,
                 gpu_tiles: HashMap::new(),
                 gpu_heights: HashMap::new(),
+                willow_preview_tex: None,
+                willow_preview_key: None,
                 surface_w,
                 surface_h,
                 frame_count: 0,
@@ -1141,6 +1147,7 @@ impl Renderer {
         viewport: &Viewport,
         dirty_tiles: &mut HashSet<(u32, TileCoord)>,
         predicted: &PredictedOverlay,
+        willow_preview: Option<&WillowPreview>,
         hover: Option<HoverCursor>,
     ) -> Result<(), String> {
         if self.surface_w <= 0 || self.surface_h <= 0 {
@@ -1178,6 +1185,8 @@ impl Renderer {
         let gl = &self.gl;
         let gpu_tiles = &mut self.gpu_tiles;
         let gpu_heights = &mut self.gpu_heights;
+        let willow_preview_tex = &mut self.willow_preview_tex;
+        let willow_preview_key = &mut self.willow_preview_key;
         let base_target = self.base_fbo;
         let height_target = self.height_fbo;
         let impasto_cfg = doc.impasto_settings.sanitized();
@@ -1713,6 +1722,92 @@ impl Renderer {
                 gl.draw_arrays(glow::TRIANGLES, 0, 6);
             }
 
+            // ---- v1.0.2 FR-WL01: live closed-polygon Willow preview overlay
+            if let Some(preview) = willow_preview {
+                if preview.tex_width > 0
+                    && preview.tex_height > 0
+                    && preview.canvas_w > 0.0
+                    && preview.canvas_h > 0.0
+                    && !preview.pixels.is_empty()
+                {
+                    let key = (preview.revision, preview.tex_width, preview.tex_height);
+                    let mut uploaded = *willow_preview_key == Some(key);
+                    if !uploaded {
+                        let tex = match *willow_preview_tex {
+                            Some(t) => Some(t),
+                            None => match gl.create_texture() {
+                                Ok(t) => {
+                                    *willow_preview_tex = Some(t);
+                                    Some(t)
+                                }
+                                Err(_) => None,
+                            },
+                        };
+                        if let Some(tex) = tex {
+                            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                            gl.tex_parameter_i32(
+                                glow::TEXTURE_2D,
+                                glow::TEXTURE_MIN_FILTER,
+                                glow::LINEAR as i32,
+                            );
+                            gl.tex_parameter_i32(
+                                glow::TEXTURE_2D,
+                                glow::TEXTURE_MAG_FILTER,
+                                glow::LINEAR as i32,
+                            );
+                            gl.tex_parameter_i32(
+                                glow::TEXTURE_2D,
+                                glow::TEXTURE_WRAP_S,
+                                glow::CLAMP_TO_EDGE as i32,
+                            );
+                            gl.tex_parameter_i32(
+                                glow::TEXTURE_2D,
+                                glow::TEXTURE_WRAP_T,
+                                glow::CLAMP_TO_EDGE as i32,
+                            );
+                            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                            gl.tex_image_2d(
+                                glow::TEXTURE_2D,
+                                0,
+                                glow::RGBA as i32,
+                                preview.tex_width as i32,
+                                preview.tex_height as i32,
+                                0,
+                                glow::RGBA,
+                                glow::UNSIGNED_BYTE,
+                                Some(&preview.pixels),
+                            );
+                            *willow_preview_key = Some(key);
+                            uploaded = true;
+                        }
+                    }
+                    if uploaded {
+                        if let Some(tex) = *willow_preview_tex {
+                            gl.enable(glow::BLEND);
+                            gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                            gl.use_program(Some(self.tile_prog));
+                            let loc_p_mvp = gl.get_uniform_location(self.tile_prog, "uMvp");
+                            let loc_p_rect = gl.get_uniform_location(self.tile_prog, "uRect");
+                            let loc_p_op = gl.get_uniform_location(self.tile_prog, "uOpacity");
+                            let loc_p_tex = gl.get_uniform_location(self.tile_prog, "uTex");
+                            gl.uniform_matrix_4_f32_slice(loc_p_mvp.as_ref(), false, &mvp);
+                            gl.uniform_4_f32(
+                                loc_p_rect.as_ref(),
+                                preview.canvas_x,
+                                preview.canvas_y,
+                                preview.canvas_w,
+                                preview.canvas_h,
+                            );
+                            gl.uniform_1_f32(loc_p_op.as_ref(), 1.0);
+                            gl.uniform_1_i32(loc_p_tex.as_ref(), 0);
+                            gl.active_texture(glow::TEXTURE0);
+                            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                            gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                        }
+                    }
+                }
+            }
+
             // ---- v0.5 FR-501: overlay predicted dabs on top of the composite
             if !predicted.is_empty() {
                 gl.enable(glow::BLEND);
@@ -1773,6 +1868,9 @@ impl Drop for Renderer {
                 }
             }
             if let Some(tex) = self.paper_tex.take() {
+                gl.delete_texture(tex);
+            }
+            if let Some(tex) = self.willow_preview_tex.take() {
                 gl.delete_texture(tex);
             }
             self.dab_batcher.destroy(gl);

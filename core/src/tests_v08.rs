@@ -600,7 +600,7 @@ fn fr802_old_v07_brush_pack_still_imports() {
         .expect("imported brush present");
     assert!(!found.blend_enabled);
     assert!((found.blend.resaturation - 0.35).abs() < 1e-6);
-    assert_eq!(PACK_VERSION, 3);
+    assert_eq!(PACK_VERSION, 4);
 
     // The new exporter emits version 2 packs with blend fields.
     let pack_bytes = lib.export_pack_bytes(&[found.uuid]).unwrap();

@@ -35,6 +35,20 @@ object ConiPainterJNI {
     @JvmStatic external fun nativeSetToolType(toolType: Int)
     @JvmStatic external fun nativeSetBrushParams(sizePx: Float, opacity: Float, argbColor: Int)
 
+    // ---------------------------------------------------------- v1.0.2 Willow Leaf Brush
+
+    /** FR-WL02/FR-WL03: Willow Leaf (lasso fill) exclusive Brush Studio params. */
+    @JvmStatic external fun nativeSetWillowBrushParams(
+        enabled: Boolean,
+        fillMode: Int,
+        windingRule: Int,
+        maxWidthPx: Float,
+        taperSharpness: Float,
+        contourSmooth: Float,
+        edgeFeatherPx: Float,
+        isEraser: Boolean
+    )
+
     // ---------------------------------------------------------- v0.8 blenders
 
     /** FR-801: select one of the 6 blender presets (also switches toolType to 4). */

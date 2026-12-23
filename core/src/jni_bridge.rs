@@ -160,6 +160,32 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetT
     let _ = engine::send_cmd(EngineCmd::SetToolType(tool_type as u8));
 }
 
+/// v1.0.2 FR-WL03: Willow Leaf (lasso fill) exclusive Brush Studio params.
+#[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetWillowBrushParams(
+    _env: JNIEnv,
+    _this: JObject,
+    enabled: jboolean,
+    fill_mode: jint,
+    winding_rule: jint,
+    max_width_px: jfloat,
+    taper_sharpness: jfloat,
+    contour_smooth: jfloat,
+    edge_feather_px: jfloat,
+    is_eraser: jboolean,
+) {
+    let _ = engine::send_cmd(EngineCmd::SetWillowBrushParams {
+        enabled: enabled != 0,
+        fill_mode: fill_mode.max(0) as u32,
+        winding_rule: winding_rule.max(0) as u32,
+        max_width_px,
+        taper_sharpness,
+        contour_smooth,
+        edge_feather_px,
+        is_eraser: is_eraser != 0,
+    });
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeSetBrushParams(
     _env: JNIEnv,

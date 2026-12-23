@@ -5,7 +5,10 @@ use crate::brush::{StrokePoint, Tool};
 use crate::brush_preset::{
     adjust_size_by_step, BrushId, BrushPresetRegistry, BrushRegistryData, PRESETS,
 };
-use crate::brush_studio::{BrushDescriptor, BrushLibrary};
+use crate::brush_studio::{BrushDescriptor, BrushLibrary, WillowBrushSettings};
+use crate::willow_brush::{
+    WillowBrushParams, WillowFillMode, WillowPreview, WindingRule,
+};
 use crate::document::{render_layer_thumbnail_argb, Document, MAX_DRAW_LAYERS};
 use crate::impasto::ImpastoGlobalSettings;
 use crate::layer::BlendMode;
@@ -67,6 +70,17 @@ pub enum EngineCmd {
     SetBrushBlendEnabled { enabled: bool },
     /// v0.8 FR-801: toolbar 混色力度 (1% ~ 100%).
     SetBlenderStrength(f32),
+    /// v1.0.2 FR-WL03: Willow Leaf (lasso fill) exclusive Brush Studio params.
+    SetWillowBrushParams {
+        enabled: bool,
+        fill_mode: u32,
+        winding_rule: u32,
+        max_width_px: f32,
+        taper_sharpness: f32,
+        contour_smooth: f32,
+        edge_feather_px: f32,
+        is_eraser: bool,
+    },
     SetBrushParams { size: f32, opacity: f32, argb: u32 },
     SelectBrushPreset { brush_id: u32 },
     ResetBrushPreset { brush_id: u32 },
@@ -538,6 +552,15 @@ struct UiSnapshot {
     impasto_light_azimuth_deg: f32,
     impasto_light_elevation_deg: f32,
     impasto_undo_spill_enabled: bool,
+    // v1.0.2 Willow Leaf brush state
+    willow_enabled: bool,
+    willow_fill_mode: u32,
+    willow_winding_rule: u32,
+    willow_max_width_px: f32,
+    willow_taper_sharpness: f32,
+    willow_contour_smooth: f32,
+    willow_edge_feather_px: f32,
+    willow_is_eraser: bool,
 }
 
 #[derive(PartialEq)]
@@ -620,6 +643,10 @@ struct EngineState {
     blender_strength: f32,
     blender_sample_all_layers: bool,
     blender_size: f32,
+    // v1.0.2 Willow Leaf live preview state
+    willow_enabled: bool,
+    willow_params: WillowBrushParams,
+    willow_preview: Option<WillowPreview>,
 }
 
 impl EngineState {
@@ -906,6 +933,22 @@ impl EngineState {
         }
     }
 
+    /// v1.0.2: mirrors the selected Brush Studio descriptor Willow settings
+    /// into the live engine state (called on brush selection / JSON edits).
+    fn sync_willow_from_selected(&mut self) {
+        let desc = self.brush_library.selected();
+        if desc.willow.enabled {
+            self.willow_enabled = true;
+            self.willow_params = desc.willow.to_params(desc.is_eraser);
+        } else {
+            self.willow_enabled = false;
+            self.willow_params = WillowBrushParams {
+                is_eraser: desc.is_eraser,
+                ..WillowBrushParams::default()
+            };
+        }
+    }
+
     /// v0.7: activates a brush descriptor for subsequent strokes and syncs the
     /// legacy size/opacity params for the active tool so existing controls work.
     fn activate_v07_brush(&mut self, uuid: &str) -> bool {
@@ -914,6 +957,7 @@ impl EngineState {
         }
         let desc = self.brush_library.selected();
         self.v07_active = true;
+        self.sync_willow_from_selected();
         if desc.is_eraser {
             self.tool = Tool::Eraser;
             self.v07_last_eraser = Some(desc.uuid.clone());
@@ -1143,6 +1187,14 @@ impl EngineState {
             impasto_light_azimuth_deg: self.doc.impasto_settings.light_azimuth_deg,
             impasto_light_elevation_deg: self.doc.impasto_settings.light_elevation_deg,
             impasto_undo_spill_enabled: self.doc.history.spill_enabled(),
+            willow_enabled: self.willow_enabled,
+            willow_fill_mode: self.willow_params.mode as u32,
+            willow_winding_rule: self.willow_params.winding_rule as u32,
+            willow_max_width_px: self.willow_params.max_width_px,
+            willow_taper_sharpness: self.willow_params.taper_sharpness,
+            willow_contour_smooth: self.willow_params.contour_smooth,
+            willow_edge_feather_px: self.willow_params.edge_feather_px,
+            willow_is_eraser: self.willow_params.is_eraser,
         };
         serde_json::to_string(&snapshot).unwrap_or_else(|_| "{}".to_string())
     }
@@ -1277,8 +1329,32 @@ impl EngineState {
             )
         } else if self.v07_active {
             let desc = self.brush_library.selected();
-            self.doc
-                .begin_stroke_v07(&desc, size, opacity, self.color_argb, filtered, tilt, angle)
+            if self.willow_enabled || desc.willow.enabled {
+                let mut params = if self.willow_enabled {
+                    self.willow_params.clone()
+                } else {
+                    desc.willow.to_params(desc.is_eraser)
+                };
+                if desc.is_eraser || self.tool == Tool::Eraser {
+                    params.is_eraser = true;
+                }
+                self.doc
+                    .begin_stroke_willow(
+                        &desc,
+                        params,
+                        size,
+                        opacity,
+                        self.color_argb,
+                        filtered,
+                        tilt,
+                        angle,
+                        1.0,
+                    )
+                    .map(|_| Vec::<TileCoord>::new())
+            } else {
+                self.doc
+                    .begin_stroke_v07(&desc, size, opacity, self.color_argb, filtered, tilt, angle)
+            }
         } else {
             self.doc.begin_stroke_with_preset_tilt(
                 preset,
@@ -1294,6 +1370,7 @@ impl EngineState {
             Ok(tiles) => {
                 let layer_id = self.doc.active_layer_id;
                 self.mark_tiles(layer_id, tiles);
+                self.willow_preview = self.doc.willow_preview();
                 self.paint_dirty = true;
             }
             Err(msg) => {
@@ -1365,6 +1442,7 @@ impl EngineState {
             angle,
         );
         self.mark_tiles(layer_id, tiles);
+        self.willow_preview = self.doc.willow_preview();
         self.paint_dirty = true;
     }
 
@@ -1391,19 +1469,28 @@ impl EngineState {
             self.stabilizer.reset();
         }
         self.predicted.clear();
-        if self.doc.end_stroke().is_some() {
+        let had_preview = self.willow_preview.take().is_some();
+        let (ended, tiles) = self.doc.end_stroke_and_tiles();
+        if ended.is_some() {
+            self.mark_tiles(layer_id, tiles);
             self.paint_dirty = true;
             self.bump_layer_content_rev(layer_id);
             self.schedule_autosave();
+        } else if had_preview {
+            self.paint_dirty = true;
         }
     }
 
     fn cancel_stylus_stroke(&mut self) {
         self.stabilizer.reset();
         self.predicted.clear();
+        let had_preview = self.willow_preview.take().is_some();
         let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
         let tiles = self.doc.cancel_stroke();
         self.mark_tiles(layer_id, tiles);
+        if had_preview {
+            self.paint_dirty = true;
+        }
     }
 
     fn build_predicted_overlay(&mut self, samples: &[(StrokePoint, f32, f32)]) {
@@ -1587,6 +1674,8 @@ impl EngineState {
                     pressure: spr,
                 });
                 self.mark_tiles(layer_id, tiles);
+                self.willow_preview = self.doc.willow_preview();
+                self.paint_dirty = true;
             }
             2 => {
                 if !self.doc.is_stroking() {
@@ -1610,17 +1699,26 @@ impl EngineState {
                     }));
                 }
                 self.mark_tiles(layer_id, tiles);
-                if self.doc.end_stroke().is_some() {
+                let had_preview = self.willow_preview.take().is_some();
+                let (ended, final_tiles) = self.doc.end_stroke_and_tiles();
+                if ended.is_some() {
+                    self.mark_tiles(layer_id, final_tiles);
                     self.paint_dirty = true;
                     self.bump_layer_content_rev(layer_id);
                     self.schedule_autosave();
+                } else if had_preview {
+                    self.paint_dirty = true;
                 }
             }
             3 => {
                 self.stabilizer.reset();
+                let had_preview = self.willow_preview.take().is_some();
                 let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
                 let tiles = self.doc.cancel_stroke();
                 self.mark_tiles(layer_id, tiles);
+                if had_preview {
+                    self.paint_dirty = true;
+                }
             }
             _ => {}
         }
@@ -1700,9 +1798,10 @@ impl EngineState {
             let doc = &self.doc;
             let viewport = &self.viewport;
             let predicted = &self.predicted;
+            let willow = self.willow_preview.as_ref();
             let dirty_tiles = &mut self.dirty_tiles;
             if let Some(renderer) = self.renderer.as_mut() {
-                match renderer.render(doc, viewport, dirty_tiles, predicted, hover) {
+                match renderer.render(doc, viewport, dirty_tiles, predicted, willow, hover) {
                     Ok(()) => {
                         self.paint_dirty = false;
                         self.force_paint_frames = self.force_paint_frames.saturating_sub(1);
@@ -1742,6 +1841,8 @@ impl EngineState {
         self.eraser_tip_override = None;
         self.content_revs.clear();
         self.sync_brush_grain();
+        self.sync_willow_from_selected();
+        self.willow_preview = None;
         self.preview_key = None;
         self.invalidate_gpu();
         self.bump_all_content_revs();
@@ -1961,6 +2062,52 @@ impl EngineState {
                         self.paint_dirty = true;
                     }
                 }
+            }
+            EngineCmd::SetWillowBrushParams {
+                enabled,
+                fill_mode,
+                winding_rule,
+                max_width_px,
+                taper_sharpness,
+                contour_smooth,
+                edge_feather_px,
+                is_eraser,
+            } => {
+                let mode = WillowFillMode::from_u32(fill_mode);
+                let rule = WindingRule::from_u32(winding_rule);
+                let params = WillowBrushParams {
+                    mode,
+                    winding_rule: rule,
+                    max_width_px,
+                    taper_sharpness,
+                    contour_smooth,
+                    edge_feather_px,
+                    is_eraser,
+                }
+                .sanitized();
+                self.willow_enabled = enabled;
+                self.willow_params = params.clone();
+                if let Some(uuid) = self.brush_library.data.selected_uuid.clone() {
+                    if let Some(mut desc) = self.brush_library.get(&uuid) {
+                        desc.willow = WillowBrushSettings {
+                            enabled,
+                            fill_mode: params.mode as u32,
+                            winding_rule: params.winding_rule as u32,
+                            max_width_px: params.max_width_px,
+                            taper_sharpness: params.taper_sharpness,
+                            contour_smooth: params.contour_smooth,
+                            edge_feather_px: params.edge_feather_px,
+                        }
+                        .sanitized();
+                        if let Err(err) = self.brush_library.update(desc) {
+                            self.push_message(err);
+                        } else {
+                            self.schedule_brush_library_save();
+                        }
+                    }
+                }
+                self.willow_preview = None;
+                self.paint_dirty = true;
             }
             EngineCmd::SetBrushParams { size, opacity, argb } => {
                 if self.tool == Tool::Blender {
@@ -2656,6 +2803,9 @@ impl EngineState {
                         self.brushes.set_params(active, desc.default_size, opacity);
                         self.sync_brush_grain();
                     }
+                    if self.brush_library.data.selected_uuid.as_deref() == Some(uuid.as_str()) {
+                        self.sync_willow_from_selected();
+                    }
                     self.schedule_brush_library_save();
                     self.schedule_brush_settings_save();
                     self.paint_dirty = true;
@@ -2684,6 +2834,9 @@ impl EngineState {
                         let active = self.brushes.selected();
                         let (_, opacity) = self.brushes.params(active);
                         self.brushes.set_params(active, desc.default_size, opacity);
+                    }
+                    if self.brush_library.data.selected_uuid.as_deref() == Some(uuid.as_str()) {
+                        self.sync_willow_from_selected();
                     }
                     self.paint_dirty = true;
                 }
@@ -3026,6 +3179,9 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         blender_strength: 0.5,
         blender_sample_all_layers: false,
         blender_size: BlenderPresetId::JustAddWater.default_size(),
+        willow_enabled: false,
+        willow_params: WillowBrushParams::default(),
+        willow_preview: None,
     };
     if let Some(dir) = state.storage_dir.clone() {
         state.doc.history.attach_spill_for_storage(&dir);
@@ -3033,6 +3189,7 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
     if state.brush_library.loaded_from_disk {
         let desc = state.brush_library.selected();
         state.v07_active = true;
+        state.sync_willow_from_selected();
         if desc.is_eraser {
             state.tool = Tool::Eraser;
             state.v07_last_eraser = Some(desc.uuid.clone());

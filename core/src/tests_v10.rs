@@ -272,7 +272,7 @@ fn fr1001_lazy_allocation_only_for_impasto_brushes() {
 
 #[test]
 fn fr1001_impasto_brushes_named_and_pack_v3_compatible() {
-    assert_eq!(PACK_VERSION, 3);
+    assert_eq!(PACK_VERSION, 4);
     let brushes = builtin_brushes();
     let oil16 = brushes.iter().find(|b| b.uuid == "builtin-oil-16").unwrap();
     assert_eq!(oil16.name, "厚涂猪鬃刷");

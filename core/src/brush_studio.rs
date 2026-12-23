@@ -20,10 +20,12 @@ pub const CUSTOM_TEXTURE_SIZE: usize = 256;
 pub const CUSTOM_TEXTURE_PIXELS: usize = CUSTOM_TEXTURE_SIZE * CUSTOM_TEXTURE_SIZE;
 pub const THUMB_SIZE: usize = 128;
 pub const PACK_MAGIC: &[u8; 8] = b"CONIBRSH";
-pub const PACK_VERSION: u16 = 3;
+pub const PACK_VERSION: u16 = 4;
 /// v0.7 packs predate the blending fields; they are still importable.
 const PACK_VERSION_V07: u16 = 1;
 const PACK_VERSION_V08: u16 = 2;
+/// v1.0.1 packs predate the Willow Leaf brush fields; still importable.
+const PACK_VERSION_V10: u16 = 3;
 pub const MAX_PACK_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_DAB_INSTANCES_PER_FRAME: usize = 1500;
 pub const FIRST_CUSTOM_TEXTURE_ID: u32 = 1000;
@@ -56,6 +58,76 @@ impl DynamicMapping {
             tilt_weight: 0.0,
             random_jitter: 0.0,
             min_value,
+        }
+    }
+}
+
+/// v1.0.2 FR-WL03: Willow Leaf (lasso fill) exclusive parameters persisted
+/// with each Brush Studio descriptor. Missing blocks on old brush JSON /
+/// custom brushes safely default to disabled.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WillowBrushSettings {
+    pub enabled: bool,
+    pub fill_mode: u32,
+    pub winding_rule: u32,
+    pub max_width_px: f32,
+    pub taper_sharpness: f32,
+    pub contour_smooth: f32,
+    pub edge_feather_px: f32,
+}
+
+impl Default for WillowBrushSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            fill_mode: 0,
+            winding_rule: 0,
+            max_width_px: 48.0,
+            taper_sharpness: 0.60,
+            contour_smooth: 0.50,
+            edge_feather_px: 0.0,
+        }
+    }
+}
+
+impl WillowBrushSettings {
+    pub fn sanitized(mut self) -> Self {
+        self.fill_mode = self.fill_mode.min(1);
+        self.winding_rule = self.winding_rule.min(1);
+        self.max_width_px = if self.max_width_px.is_finite() {
+            self.max_width_px.clamp(1.0, 300.0)
+        } else {
+            48.0
+        };
+        self.taper_sharpness = if self.taper_sharpness.is_finite() {
+            self.taper_sharpness.clamp(0.0, 1.0)
+        } else {
+            0.60
+        };
+        self.contour_smooth = if self.contour_smooth.is_finite() {
+            self.contour_smooth.clamp(0.0, 1.0)
+        } else {
+            0.50
+        };
+        self.edge_feather_px = if self.edge_feather_px.is_finite() {
+            self.edge_feather_px.clamp(0.0, 20.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    pub fn to_params(&self, is_eraser: bool) -> crate::willow_brush::WillowBrushParams {
+        let s = self.clone().sanitized();
+        crate::willow_brush::WillowBrushParams {
+            mode: crate::willow_brush::WillowFillMode::from_u32(s.fill_mode),
+            winding_rule: crate::willow_brush::WindingRule::from_u32(s.winding_rule),
+            max_width_px: s.max_width_px,
+            taper_sharpness: s.taper_sharpness,
+            contour_smooth: s.contour_smooth,
+            edge_feather_px: s.edge_feather_px,
+            is_eraser,
         }
     }
 }
@@ -114,6 +186,9 @@ pub struct BrushDescriptor {
     /// height tiles); oil/pastel impasto brushes use 0.45..1.0.
     #[serde(default)]
     pub impasto_depth: f32,
+    /// v1.0.2 FR-WL03: Willow Leaf parameters (disabled for regular brushes).
+    #[serde(default)]
+    pub willow: WillowBrushSettings,
 }
 
 /// 生成 ConiPainter v0.7 出厂内置 35 款专业笔刷初始化表
@@ -151,6 +226,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-sketch-02".into(),
@@ -189,6 +265,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-sketch-03".into(),
@@ -227,6 +304,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-sketch-04".into(),
@@ -265,6 +343,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-sketch-05".into(),
@@ -297,6 +376,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
 
         // ==================== 二、水墨勾线类 (5款) ====================
@@ -331,6 +411,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-ink-07".into(),
@@ -363,6 +444,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-ink-08".into(),
@@ -407,6 +489,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-ink-09".into(),
@@ -439,6 +522,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-ink-10".into(),
@@ -477,6 +561,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
 
         // ==================== 三、水彩类 (5款) ====================
@@ -511,6 +596,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-wc-12".into(),
@@ -543,6 +629,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-wc-13".into(),
@@ -575,6 +662,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-wc-14".into(),
@@ -607,6 +695,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-wc-15".into(),
@@ -639,6 +728,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
 
         // ==================== 四、油画厚刷类 (5款) ====================
@@ -673,6 +763,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 1.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-oil-17".into(),
@@ -705,6 +796,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.75,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-oil-18".into(),
@@ -737,6 +829,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.55,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-oil-19".into(),
@@ -775,6 +868,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 1.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-oil-20".into(),
@@ -807,6 +901,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.45,
+            willow: WillowBrushSettings::default(),
         },
 
         // ==================== 五、粉彩炭笔类 (5款) ====================
@@ -841,6 +936,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-pastel-22".into(),
@@ -873,6 +969,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-pastel-23".into(),
@@ -905,6 +1002,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.80,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-pastel-24".into(),
@@ -943,6 +1041,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-pastel-25".into(),
@@ -975,6 +1074,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
 
         // ==================== 六、喷枪类 (4款) ====================
@@ -1009,6 +1109,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-air-27".into(),
@@ -1041,6 +1142,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-air-28".into(),
@@ -1079,6 +1181,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-air-29".into(),
@@ -1111,6 +1214,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
 
         // ==================== 七、纹理特效类 (4款) ====================
@@ -1157,6 +1261,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-fx-31".into(),
@@ -1201,6 +1306,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-fx-32".into(),
@@ -1239,6 +1345,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-fx-33".into(),
@@ -1277,6 +1384,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
 
         // ==================== 八、橡皮类 (2款) ====================
@@ -1311,6 +1419,7 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         },
         BrushDescriptor {
             uuid: "builtin-eraser-35".into(),
@@ -1343,6 +1452,173 @@ pub fn builtin_brushes() -> Vec<BrushDescriptor> {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
+        },
+
+        // ==================== v1.0.2 柳叶笔 (3款 + 柳叶橡皮) ====================
+        BrushDescriptor {
+            uuid: "builtin-willow-36".into(),
+            name: "经典柳叶剪影笔".into(),
+            category: "水墨".into(),
+            is_built_in: true,
+            is_eraser: false,
+            dab_texture_id: 0,
+            roundness: 1.0,
+            base_angle_deg: 0.0,
+            follow_stroke_dir: true,
+            default_size: 64.0,
+            spacing_ratio: 0.10,
+            scatter_radius: 0.0,
+            count_per_step: 1,
+            taper_start: 0.08,
+            taper_end: 0.10,
+            size_dynamics: DynamicMapping::pressure(0.35, 0.55),
+            opacity_dynamics: DynamicMapping::pressure(0.45, 0.35),
+            flow_dynamics: DynamicMapping::fixed(1.0),
+            angle_jitter: 0.0,
+            grain_enabled: false,
+            grain_penetration: 0.0,
+            grain_blend_mode: 0,
+            wet_edge_strength: 0.0,
+            wet_edge_width: 0.10,
+            hue_jitter: 0.0,
+            saturation_jitter: 0.0,
+            brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
+            impasto_depth: 0.35,
+            willow: WillowBrushSettings {
+                enabled: true,
+                fill_mode: 0,
+                winding_rule: 0,
+                max_width_px: 64.0,
+                taper_sharpness: 0.65,
+                contour_smooth: 0.55,
+                edge_feather_px: 0.0,
+            },
+        },
+        BrushDescriptor {
+            uuid: "builtin-willow-37".into(),
+            name: "发丝精细柳叶笔".into(),
+            category: "水墨".into(),
+            is_built_in: true,
+            is_eraser: false,
+            dab_texture_id: 0,
+            roundness: 1.0,
+            base_angle_deg: 0.0,
+            follow_stroke_dir: true,
+            default_size: 14.0,
+            spacing_ratio: 0.08,
+            scatter_radius: 0.0,
+            count_per_step: 1,
+            taper_start: 0.02,
+            taper_end: 0.02,
+            size_dynamics: DynamicMapping::pressure(0.85, 0.30),
+            opacity_dynamics: DynamicMapping::pressure(0.35, 0.55),
+            flow_dynamics: DynamicMapping::fixed(1.0),
+            angle_jitter: 0.0,
+            grain_enabled: false,
+            grain_penetration: 0.0,
+            grain_blend_mode: 0,
+            wet_edge_strength: 0.0,
+            wet_edge_width: 0.10,
+            hue_jitter: 0.0,
+            saturation_jitter: 0.0,
+            brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
+            impasto_depth: 0.0,
+            willow: WillowBrushSettings {
+                enabled: true,
+                fill_mode: 1,
+                winding_rule: 0,
+                max_width_px: 14.0,
+                taper_sharpness: 0.85,
+                contour_smooth: 0.35,
+                edge_feather_px: 0.0,
+            },
+        },
+        BrushDescriptor {
+            uuid: "builtin-willow-38".into(),
+            name: "水墨飞白柳叶笔".into(),
+            category: "水墨".into(),
+            is_built_in: true,
+            is_eraser: false,
+            dab_texture_id: 101,
+            roundness: 0.85,
+            base_angle_deg: 0.0,
+            follow_stroke_dir: true,
+            default_size: 48.0,
+            spacing_ratio: 0.12,
+            scatter_radius: 0.0,
+            count_per_step: 1,
+            taper_start: 0.12,
+            taper_end: 0.16,
+            size_dynamics: DynamicMapping::pressure(0.55, 0.40),
+            opacity_dynamics: DynamicMapping::pressure(0.50, 0.30),
+            flow_dynamics: DynamicMapping::fixed(0.95),
+            angle_jitter: 0.0,
+            grain_enabled: true,
+            grain_penetration: 0.55,
+            grain_blend_mode: 0,
+            wet_edge_strength: 0.0,
+            wet_edge_width: 0.10,
+            hue_jitter: 0.0,
+            saturation_jitter: 0.0,
+            brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
+            impasto_depth: 0.25,
+            willow: WillowBrushSettings {
+                enabled: true,
+                fill_mode: 1,
+                winding_rule: 1,
+                max_width_px: 48.0,
+                taper_sharpness: 0.55,
+                contour_smooth: 0.50,
+                edge_feather_px: 2.5,
+            },
+        },
+        BrushDescriptor {
+            uuid: "builtin-willow-39".into(),
+            name: "柳叶橡皮".into(),
+            category: "橡皮".into(),
+            is_built_in: true,
+            is_eraser: true,
+            dab_texture_id: 0,
+            roundness: 1.0,
+            base_angle_deg: 0.0,
+            follow_stroke_dir: true,
+            default_size: 36.0,
+            spacing_ratio: 0.10,
+            scatter_radius: 0.0,
+            count_per_step: 1,
+            taper_start: 0.0,
+            taper_end: 0.0,
+            size_dynamics: DynamicMapping::pressure(0.45, 0.55),
+            opacity_dynamics: DynamicMapping::pressure(0.45, 0.45),
+            flow_dynamics: DynamicMapping::fixed(1.0),
+            angle_jitter: 0.0,
+            grain_enabled: false,
+            grain_penetration: 0.0,
+            grain_blend_mode: 0,
+            wet_edge_strength: 0.0,
+            wet_edge_width: 0.10,
+            hue_jitter: 0.0,
+            saturation_jitter: 0.0,
+            brightness_jitter: 0.0,
+            blend_enabled: false,
+            blend: BrushBlendParams::default(),
+            impasto_depth: 0.0,
+            willow: WillowBrushSettings {
+                enabled: true,
+                fill_mode: 0,
+                winding_rule: 0,
+                max_width_px: 36.0,
+                taper_sharpness: 0.60,
+                contour_smooth: 0.50,
+                edge_feather_px: 0.0,
+            },
         },
     ]
 }
@@ -1433,6 +1709,7 @@ impl BrushDescriptor {
             self.impasto_depth = 0.0;
         }
         self.impasto_depth = self.impasto_depth.clamp(0.0, 2.0);
+        self.willow = self.willow.clone().sanitized();
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -3317,6 +3594,8 @@ impl BrushLibrary {
             }
             json.push_str(",\"defaultSize\":");
             let _ = std::fmt::Write::write_fmt(&mut json, format_args!("{}", b.default_size));
+            json.push_str(",\"willowEnabled\":");
+            json.push_str(if b.willow.enabled { "true" } else { "false" });
             json.push_str(",\"thumbnailPngBase64\":\"");
             json.push_str(&thumbnails[i]);
             json.push('"');
@@ -3420,6 +3699,7 @@ impl BrushDescriptorV08 {
             blend_enabled: self.blend_enabled,
             blend: self.blend,
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         }
     }
 }
@@ -3428,6 +3708,88 @@ impl BrushDescriptorV08 {
 struct BrushPackPayloadV08 {
     schema_version: u32,
     brushes: Vec<BrushDescriptorV08>,
+    thumbnails: Vec<Vec<u8>>,
+    textures: Vec<PackTexture>,
+}
+
+/// Exact v1.0.1 (pack version 3) descriptor layout: identical to current
+/// minus the v1.0.2 Willow Leaf settings block.
+#[derive(Debug, Deserialize)]
+struct BrushDescriptorV10 {
+    uuid: String,
+    name: String,
+    category: String,
+    is_built_in: bool,
+    is_eraser: bool,
+    dab_texture_id: u32,
+    roundness: f32,
+    base_angle_deg: f32,
+    follow_stroke_dir: bool,
+    default_size: f32,
+    spacing_ratio: f32,
+    scatter_radius: f32,
+    count_per_step: u32,
+    taper_start: f32,
+    taper_end: f32,
+    size_dynamics: DynamicMapping,
+    opacity_dynamics: DynamicMapping,
+    flow_dynamics: DynamicMapping,
+    angle_jitter: f32,
+    grain_enabled: bool,
+    grain_penetration: f32,
+    grain_blend_mode: u8,
+    wet_edge_strength: f32,
+    wet_edge_width: f32,
+    hue_jitter: f32,
+    saturation_jitter: f32,
+    brightness_jitter: f32,
+    blend_enabled: bool,
+    blend: BrushBlendParams,
+    impasto_depth: f32,
+}
+
+impl BrushDescriptorV10 {
+    fn into_current(self) -> BrushDescriptor {
+        BrushDescriptor {
+            uuid: self.uuid,
+            name: self.name,
+            category: self.category,
+            is_built_in: self.is_built_in,
+            is_eraser: self.is_eraser,
+            dab_texture_id: self.dab_texture_id,
+            roundness: self.roundness,
+            base_angle_deg: self.base_angle_deg,
+            follow_stroke_dir: self.follow_stroke_dir,
+            default_size: self.default_size,
+            spacing_ratio: self.spacing_ratio,
+            scatter_radius: self.scatter_radius,
+            count_per_step: self.count_per_step,
+            taper_start: self.taper_start,
+            taper_end: self.taper_end,
+            size_dynamics: self.size_dynamics,
+            opacity_dynamics: self.opacity_dynamics,
+            flow_dynamics: self.flow_dynamics,
+            angle_jitter: self.angle_jitter,
+            grain_enabled: self.grain_enabled,
+            grain_penetration: self.grain_penetration,
+            grain_blend_mode: self.grain_blend_mode,
+            wet_edge_strength: self.wet_edge_strength,
+            wet_edge_width: self.wet_edge_width,
+            hue_jitter: self.hue_jitter,
+            saturation_jitter: self.saturation_jitter,
+            brightness_jitter: self.brightness_jitter,
+            blend_enabled: self.blend_enabled,
+            blend: self.blend,
+            impasto_depth: self.impasto_depth,
+            willow: WillowBrushSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct BrushPackPayloadV10 {
+    schema_version: u32,
+    brushes: Vec<BrushDescriptorV10>,
     thumbnails: Vec<Vec<u8>>,
     textures: Vec<PackTexture>,
 }
@@ -3498,6 +3860,7 @@ impl BrushDescriptorV07 {
             blend_enabled: false,
             blend: BrushBlendParams::default(),
             impasto_depth: 0.0,
+            willow: WillowBrushSettings::default(),
         }
     }
 }
@@ -3602,7 +3965,11 @@ impl BrushLibrary {
             return Err("不是有效的 .conibrush 笔刷包（文件头不匹配）".to_string());
         }
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        if version != PACK_VERSION && version != PACK_VERSION_V08 && version != PACK_VERSION_V07 {
+        if version != PACK_VERSION
+            && version != PACK_VERSION_V10
+            && version != PACK_VERSION_V08
+            && version != PACK_VERSION_V07
+        {
             return Err(format!("不支持的笔刷包版本: {}", version));
         }
         let count = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
@@ -3651,6 +4018,15 @@ impl BrushLibrary {
             BrushPackPayload {
                 schema_version: old.schema_version,
                 brushes: old.brushes.into_iter().map(BrushDescriptorV08::into_current).collect(),
+                thumbnails: old.thumbnails,
+                textures: old.textures,
+            }
+        } else if version == PACK_VERSION_V10 {
+            let old: BrushPackPayloadV10 =
+                bincode::deserialize(&raw).map_err(|_| "笔刷包内容格式不兼容".to_string())?;
+            BrushPackPayload {
+                schema_version: old.schema_version,
+                brushes: old.brushes.into_iter().map(BrushDescriptorV10::into_current).collect(),
                 thumbnails: old.thumbnails,
                 textures: old.textures,
             }

@@ -25,6 +25,10 @@ use crate::paper::{
 };
 use crate::stylus::tilt_mapping;
 use crate::tile::{TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
+use crate::willow_brush::{
+    rasterize_polygon_coverage, rasterize_willow_preview, WillowBrushParams, WillowContourBuilder,
+    WillowPreview,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -88,6 +92,9 @@ pub struct ActiveStroke {
     /// Pre-stroke impasto height snapshots for undo/cancel.
     pub impasto_before: HashMap<TileCoord, Option<Arc<ImpastoHeightTile>>>,
     pub impasto_touched: Vec<TileCoord>,
+    /// v1.0.2 FR-WL01: Willow Leaf contour builder while a lasso-fill stroke
+    /// is in flight. No tiles are modified until touch-up baking.
+    pub willow: Option<WillowContourBuilder>,
 }
 
 impl ActiveStroke {
@@ -138,6 +145,8 @@ pub struct Document {
     pub watercolor_params: WatercolorBrushParams,
     /// FR-1001 global impasto lighting settings (persisted in .coniproj v4).
     pub impasto_settings: ImpastoGlobalSettings,
+    /// v1.0.2 live Willow preview invalidation counter.
+    pub willow_revision: u64,
 }
 
 impl Document {
@@ -171,6 +180,7 @@ impl Document {
             watercolor: HashMap::new(),
             watercolor_params: WatercolorBrushParams::default(),
             impasto_settings: ImpastoGlobalSettings::default(),
+            willow_revision: 1,
         }
     }
 
@@ -208,6 +218,7 @@ impl Document {
             watercolor: HashMap::new(),
             watercolor_params: WatercolorBrushParams::default(),
             impasto_settings: ImpastoGlobalSettings::default(),
+            willow_revision: 1,
         }
     }
 
@@ -1070,6 +1081,7 @@ impl Document {
             impasto_flatten: false,
             impasto_before: HashMap::new(),
             impasto_touched: Vec::new(),
+            willow: None,
         };
         let touched = stamp_dab(
             &mut self.layers,
@@ -1123,6 +1135,20 @@ impl Document {
         let layer_id = self.layers[index].id;
         let mut d = desc.clone();
         d.sanitize();
+        if d.willow.enabled {
+            let params = d.willow.to_params(d.is_eraser);
+            return self.begin_stroke_willow(
+                &d,
+                params,
+                base_size,
+                opacity,
+                color_argb,
+                p,
+                tilt_rad,
+                orientation_rad,
+                blend_strength,
+            );
+        }
         let is_eraser = d.is_eraser;
         let tool = if is_eraser { Tool::Eraser } else { Tool::Brush };
         let preset = if is_eraser {
@@ -1201,6 +1227,7 @@ impl Document {
                 impasto_flatten: false,
                 impasto_before: HashMap::new(),
                 impasto_touched: Vec::new(),
+                willow: None,
             };
             let touched = self.stamp_watercolor_dabs(&mut stroke, &first_dabs);
             for c in &touched {
@@ -1261,6 +1288,7 @@ impl Document {
             impasto_flatten: !is_eraser && d.uuid == "builtin-oil-19",
             impasto_before: HashMap::new(),
             impasto_touched: Vec::new(),
+            willow: None,
         };
         let mut set: HashSet<TileCoord> = HashSet::new();
         for dab in &first_dabs {
@@ -1280,10 +1308,99 @@ impl Document {
         Ok(out)
     }
 
+    /// v1.0.2 FR-WL01/FR-WL05: starts a Willow Leaf (lasso fill) stroke.
+    /// The closed polygon is only previewed while dragging; touch-up bakes
+    /// the anti-aliased polygon into COW tiles and one undo step.
+    pub fn begin_stroke_willow(
+        &mut self,
+        desc: &BrushDescriptor,
+        params: WillowBrushParams,
+        base_size: f32,
+        opacity: f32,
+        color_argb: u32,
+        p: StrokePoint,
+        tilt_rad: f32,
+        orientation_rad: f32,
+        blend_strength: f32,
+    ) -> Result<Vec<TileCoord>, String> {
+        let index = self.active_paint_index()?;
+        let layer_id = self.layers[index].id;
+        let _ = self.bake_watercolor_layer(layer_id);
+        let mut d = desc.clone();
+        d.sanitize();
+        let mut params = params.sanitized();
+        params.is_eraser = params.is_eraser || d.is_eraser;
+        let is_eraser = params.is_eraser;
+        let tool = if is_eraser { Tool::Eraser } else { Tool::Brush };
+        let preset = if is_eraser {
+            *BrushId::HardEraser.preset()
+        } else {
+            *BrushId::HardRound.preset()
+        };
+        let (interp, _first) = StrokeInterpolator::new_with_preset_tilt(
+            p,
+            base_size,
+            preset,
+            tilt_rad,
+            orientation_rad,
+        );
+        let paper = if d.grain_enabled && !is_eraser {
+            let grain = BrushGrainParams {
+                grain_enabled: true,
+                grain_penetration: d.grain_penetration,
+                pressure_to_grain: 0.5,
+            }
+            .sanitized();
+            texture_for(self.paper.active_paper, self.custom_paper.as_ref())
+                .map(|tex| PaperStroke::new(tex, self.paper, grain))
+        } else {
+            None
+        };
+        let mut builder = WillowContourBuilder::new(params);
+        builder.push_point(glam::Vec2::new(p.x, p.y), p.pressure);
+        let _ = blend_strength;
+        let stroke = ActiveStroke {
+            layer_id,
+            tool,
+            preset,
+            opacity: opacity.clamp(0.0, 1.0),
+            color_argb,
+            interp,
+            before: HashMap::new(),
+            mask: HashMap::new(),
+            touched_order: Vec::new(),
+            paper,
+            descriptor: Some(d.clone()),
+            v07_gen: None,
+            blend: None,
+            watercolor_brush: None,
+            watercolor_before: None,
+            impasto_depth: if !is_eraser && self.impasto_settings.enabled {
+                d.impasto_depth * self.impasto_settings.depth_scale
+            } else {
+                0.0
+            },
+            impasto_flatten: !is_eraser && d.uuid == "builtin-oil-19",
+            impasto_before: HashMap::new(),
+            impasto_touched: Vec::new(),
+            willow: Some(builder),
+        };
+        self.willow_revision = self.willow_revision.wrapping_add(1);
+        self.stroke = Some(stroke);
+        Ok(Vec::new())
+    }
+
     pub fn stroke_to(&mut self, p: StrokePoint) -> Vec<TileCoord> {
         let Some(stroke) = self.stroke.as_mut() else {
             return Vec::new();
         };
+        if stroke.willow.is_some() {
+            if let Some(builder) = stroke.willow.as_mut() {
+                builder.push_point(glam::Vec2::new(p.x, p.y), p.pressure);
+            }
+            self.willow_revision = self.willow_revision.wrapping_add(1);
+            return Vec::new();
+        }
         let mut set: HashSet<TileCoord> = HashSet::new();
         if stroke.v07_gen.is_some() {
             let (tilt, orientation) = stroke.interp.tilt();
@@ -1337,10 +1454,305 @@ impl Document {
         out
     }
 
+    /// v1.0.2: live preview of the in-flight Willow closed polygon (None when
+    /// no Willow stroke is active).
+    pub fn willow_preview(&self) -> Option<WillowPreview> {
+        let stroke = self.stroke.as_ref()?;
+        let builder = stroke.willow.as_ref()?;
+        let polygon = builder.build_closed_polygon();
+        if polygon.len() < 3 {
+            return None;
+        }
+        let is_eraser = builder.params.is_eraser
+            || stroke.tool == Tool::Eraser
+            || stroke
+                .descriptor
+                .as_ref()
+                .map(|d| d.is_eraser)
+                .unwrap_or(false);
+        rasterize_willow_preview(
+            &polygon,
+            &builder.params,
+            stroke.color_argb,
+            stroke.opacity,
+            is_eraser,
+            self.width as i32,
+            self.height as i32,
+            self.willow_revision,
+        )
+    }
+
+    /// v1.0.2 FR-WL01/FR-WL04/FR-WL05: rasterizes the closed Willow polygon
+    /// into sparse COW tiles on touch-up, honoring alpha lock, clipping
+    /// masks, paper grain, impasto height and eraser DstOut.
+    fn bake_willow_stroke(&mut self, stroke: &mut ActiveStroke) -> Vec<TileCoord> {
+        let (polygon, params, pressure_avg) = match stroke.willow.as_ref() {
+            Some(builder) => {
+                if !builder.meets_min_displacement() {
+                    return Vec::new();
+                }
+                let polygon = builder.build_closed_polygon();
+                if polygon.len() < 3 {
+                    return Vec::new();
+                }
+                let points = builder.smoothed_points();
+                let sum: f32 = points.iter().map(|p| p.pressure).sum();
+                let avg = if points.is_empty() {
+                    0.5
+                } else {
+                    (sum / points.len() as f32).clamp(0.0, 1.0)
+                };
+                (polygon, builder.params.clone().sanitized(), avg)
+            }
+            None => return Vec::new(),
+        };
+        let coverage = rasterize_polygon_coverage(
+            &polygon,
+            self.width as i32,
+            self.height as i32,
+            params.winding_rule,
+            params.edge_feather_px,
+        );
+        if coverage.is_empty() {
+            return Vec::new();
+        }
+        let Some(layer_index) = self.layer_index(stroke.layer_id) else {
+            return Vec::new();
+        };
+        let is_eraser = params.is_eraser
+            || stroke.tool == Tool::Eraser
+            || stroke
+                .descriptor
+                .as_ref()
+                .map(|d| d.is_eraser)
+                .unwrap_or(false);
+        let alpha_locked = self.layers[layer_index].alpha_locked;
+        if alpha_locked && is_eraser {
+            return Vec::new();
+        }
+        let layer_is_clipped = self.layers[layer_index].is_clipped;
+        let clip_base = if layer_is_clipped {
+            clip_base_index(&self.layers, layer_index)
+        } else {
+            None
+        };
+        if layer_is_clipped && clip_base.is_none() {
+            return Vec::new();
+        }
+        if let Some(bi) = clip_base {
+            let base = &self.layers[bi];
+            if !base.is_visible || base.opacity <= 0.0 {
+                return Vec::new();
+            }
+        }
+        let stroke_op = stroke.opacity.clamp(0.0, 1.0);
+        if stroke_op <= 0.0 {
+            return Vec::new();
+        }
+        let [cr, cg, cb, ca] = argb_to_rgba(stroke.color_argb);
+        let color_a = ca as f32 / 255.0;
+        if !is_eraser && color_a <= 0.0 {
+            return Vec::new();
+        }
+        let impasto_depth = if !is_eraser && stroke.impasto_depth > 0.0 {
+            stroke.impasto_depth * (0.35 + 0.65 * pressure_avg) * 0.5
+        } else {
+            0.0
+        };
+        let flatten = stroke.impasto_flatten;
+        let (grain_blend_mode, grain_penetration) = stroke
+            .descriptor
+            .as_ref()
+            .map(|d| (d.grain_blend_mode, d.grain_penetration.clamp(0.0, 1.0)))
+            .unwrap_or((0, 0.0));
+        let bx0 = coverage.origin_x;
+        let by0 = coverage.origin_y;
+        let bx1 = bx0 + coverage.width as i32;
+        let by1 = by0 + coverage.height as i32;
+        let half_w = ((bx1 - bx0) as f32 * 0.5).max(1.0);
+        let half_h = ((by1 - by0) as f32 * 0.5).max(1.0);
+        let center_x = (bx0 + bx1) as f32 * 0.5;
+        let center_y = (by0 + by1) as f32 * 0.5;
+
+        let tx0 = bx0.div_euclid(TILE_SIZE_I32);
+        let tx1 = (bx1 - 1).div_euclid(TILE_SIZE_I32);
+        let ty0 = by0.div_euclid(TILE_SIZE_I32);
+        let ty1 = (by1 - 1).div_euclid(TILE_SIZE_I32);
+
+        let (before_layers, rest) = self.layers.split_at_mut(layer_index);
+        let base_opt = clip_base.map(|bi| &before_layers[bi]);
+        let layer = &mut rest[0];
+        let tiles_map = &mut layer.tiles;
+        let impasto_map = &mut layer.impasto_tiles;
+
+        for ty in ty0..=ty1 {
+            for tx in tx0..=tx1 {
+                let coord = TileCoord::new(tx, ty);
+                let ox = tx * TILE_SIZE_I32;
+                let oy = ty * TILE_SIZE_I32;
+                let px0 = bx0.max(ox);
+                let px1 = bx1.min(ox + TILE_SIZE_I32);
+                let py0 = by0.max(oy);
+                let py1 = by1.min(oy + TILE_SIZE_I32);
+                if px0 >= px1 || py0 >= py1 {
+                    continue;
+                }
+                let alpha_snapshot: Option<Arc<TileData>> = if alpha_locked {
+                    tiles_map.get(&coord).cloned()
+                } else {
+                    None
+                };
+                let mut tile_ref: Option<&mut TileData> = None;
+                for py in py0..py1 {
+                    for px in px0..px1 {
+                        let cov8 = coverage.get(px, py);
+                        if cov8 == 0 {
+                            continue;
+                        }
+                        let mut cov = cov8 as f32 / 255.0;
+                        if let Some(base) = base_opt {
+                            let clip = if base.is_background {
+                                base_layer_alpha(base) * base.opacity.clamp(0.0, 1.0)
+                            } else {
+                                base_pixel_alpha(base, px, py) * base.opacity.clamp(0.0, 1.0)
+                            };
+                            cov *= clip;
+                            if cov <= 1e-4 {
+                                continue;
+                            }
+                        }
+                        if !is_eraser {
+                            if let Some(paper) = stroke.paper.as_ref() {
+                                let mask = paper.grain_mask_at(
+                                    px as f32 + 0.5,
+                                    py as f32 + 0.5,
+                                    pressure_avg,
+                                );
+                                if grain_blend_mode == 0 {
+                                    cov *= mask;
+                                } else {
+                                    cov *= 1.0 - grain_penetration * (1.0 - mask);
+                                }
+                                if cov <= 1e-4 {
+                                    continue;
+                                }
+                            }
+                        }
+                        let a = (cov * stroke_op).clamp(0.0, 1.0);
+                        if a <= 0.001 {
+                            continue;
+                        }
+                        let lx = (px - ox) as usize;
+                        let ly = (py - oy) as usize;
+                        let off = TileData::pixel_offset(lx, ly);
+                        if alpha_locked {
+                            let base_a = alpha_snapshot
+                                .as_ref()
+                                .map(|t| t.pixels[off + 3])
+                                .unwrap_or(0);
+                            if base_a == 0 {
+                                continue;
+                            }
+                        }
+                        if tile_ref.is_none() {
+                            if !stroke.before.contains_key(&coord) {
+                                let previous = tiles_map.get(&coord).cloned();
+                                stroke.before.insert(coord, previous);
+                                stroke.touched_order.push(coord);
+                            }
+                            let arc = tiles_map
+                                .entry(coord)
+                                .or_insert_with(|| Arc::new(TileData::new_transparent()));
+                            let tile = Arc::make_mut(arc);
+                            tile.is_dirty_gpu = true;
+                            tile_ref = Some(tile);
+                        }
+                        let tile = tile_ref.as_deref_mut().unwrap();
+                        {
+                            let p = &mut tile.pixels[off..off + 4];
+                            if is_eraser {
+                                let inv = 1.0 - a;
+                                p[0] = (p[0] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                                p[1] = (p[1] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                                p[2] = (p[2] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                                p[3] = (p[3] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+                            } else if alpha_locked {
+                                let base_a = alpha_snapshot
+                                    .as_ref()
+                                    .map(|t| t.pixels[off + 3])
+                                    .unwrap_or(0) as f32
+                                    / 255.0;
+                                let sa = (a * base_a * color_a).clamp(0.0, 1.0);
+                                let inv = 1.0 - sa;
+                                p[0] = (cr as f32 * sa + p[0] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[1] = (cg as f32 * sa + p[1] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[2] = (cb as f32 * sa + p[2] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                            } else {
+                                let sa = (a * color_a).clamp(0.0, 1.0);
+                                let inv = 1.0 - sa;
+                                p[0] = (cr as f32 * sa + p[0] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[1] = (cg as f32 * sa + p[1] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[2] = (cb as f32 * sa + p[2] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                                p[3] = (255.0 * sa + p[3] as f32 * inv + 0.5)
+                                    .clamp(0.0, 255.0) as u8;
+                            }
+                        }
+                        if impasto_depth > 0.0 {
+                            if !stroke.impasto_before.contains_key(&coord) {
+                                let previous = impasto_map.get(&coord).cloned();
+                                stroke.impasto_before.insert(coord, previous);
+                                stroke.impasto_touched.push(coord);
+                            }
+                            let arc = impasto_map.entry(coord).or_insert_with(|| {
+                                Arc::new(ImpastoHeightTile::new_zeroed())
+                            });
+                            let height_tile = Arc::make_mut(arc);
+                            height_tile.is_dirty_gpu = true;
+                            let nx = ((px as f32 + 0.5 - center_x) / half_w).clamp(-1.0, 1.0);
+                            let ny = ((py as f32 + 0.5 - center_y) / half_h).clamp(-1.0, 1.0);
+                            apply_height_dab_pixel(
+                                height_tile,
+                                lx,
+                                ly,
+                                nx,
+                                ny,
+                                cov,
+                                impasto_depth,
+                                flatten,
+                                0.0,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = stroke.touched_order.clone();
+        out.sort();
+        out
+    }
+
     /// Finishes the active stroke and pushes one COW undo step. Returns the
     /// layer id when the stroke actually modified pixels.
     pub fn end_stroke(&mut self) -> Option<u32> {
-        let mut stroke = self.stroke.take()?;
+        self.end_stroke_and_tiles().0
+    }
+
+    /// v1.0.2: same as end_stroke but also returns every touched tile so the
+    /// Android engine can upload the final baked Willow tiles immediately.
+    pub fn end_stroke_and_tiles(&mut self) -> (Option<u32>, Vec<TileCoord>) {
+        let Some(mut stroke) = self.stroke.take() else {
+            return (None, Vec::new());
+        };
+        self.willow_revision = self.willow_revision.wrapping_add(1);
+        if stroke.willow.is_some() {
+            let _ = self.bake_willow_stroke(&mut stroke);
+        }
         if let Some(mut gen) = stroke.v07_gen.take() {
             let tail = gen.finish_dabs();
             if stroke.watercolor_brush.is_some() {
@@ -1363,9 +1775,11 @@ impl Document {
             }
         }
         if stroke.touched_order.is_empty() && stroke.impasto_touched.is_empty() {
-            return None;
+            return (None, Vec::new());
         }
         let layer_id = stroke.layer_id;
+        let mut touched_out = stroke.touched_order.clone();
+        touched_out.sort();
         let mut modified_tiles = Vec::with_capacity(stroke.touched_order.len());
         for coord in &stroke.touched_order {
             let before = stroke.before.remove(coord).unwrap_or(None);
@@ -1383,7 +1797,7 @@ impl Document {
             watercolor: stroke.watercolor_before.take(),
             impasto_modified,
         }));
-        Some(layer_id)
+        (Some(layer_id), touched_out)
     }
 
     /// Cancels the active stroke and rolls every touched tile back to its
@@ -1392,6 +1806,7 @@ impl Document {
         let Some(mut stroke) = self.stroke.take() else {
             return Vec::new();
         };
+        self.willow_revision = self.willow_revision.wrapping_add(1);
         if let Some(wc_before) = stroke.watercolor_before.take() {
             if let Some(index) = self.layer_index(stroke.layer_id) {
                 self.layers[index].tiles = wc_before.layer_tiles;
@@ -1460,6 +1875,9 @@ impl Document {
         let Some(stroke) = self.stroke.as_ref() else {
             return Vec::new();
         };
+        if stroke.willow.is_some() {
+            return Vec::new();
+        }
         if let Some(gen) = stroke.v07_gen.as_ref() {
             let mut gen = gen.clone();
             let mut out = Vec::new();

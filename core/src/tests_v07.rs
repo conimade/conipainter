@@ -50,7 +50,8 @@ fn white_dot_png(path: &PathBuf, size: usize, invert_test: bool) {
 #[test]
 fn fr701_35_builtin_brushes_categories_and_textures() {
     let brushes = builtin_brushes();
-    assert_eq!(brushes.len(), 35);
+    // v1.0.2 adds 3 Willow Leaf presets + 1 Willow eraser preset.
+    assert_eq!(brushes.len(), 39);
     let mut counts = std::collections::HashMap::new();
     let mut uuids = std::collections::HashSet::new();
     let mut names = std::collections::HashSet::new();
@@ -66,13 +67,13 @@ fn fr701_35_builtin_brushes_categories_and_textures() {
     }
     let expected = [
         ("素描", 5),
-        ("水墨", 5),
+        ("水墨", 8),
         ("水彩", 5),
         ("油画", 5),
         ("粉彩", 5),
         ("喷枪", 4),
         ("特效", 4),
-        ("橡皮", 2),
+        ("橡皮", 3),
     ];
     assert_eq!(CATEGORIES.len(), 8);
     for (cat, n) in expected {
@@ -82,7 +83,7 @@ fn fr701_35_builtin_brushes_categories_and_textures() {
     assert!(brushes.iter().any(|b| b.dab_texture_id == 101));
     assert!(brushes.iter().any(|b| b.dab_texture_id == 704));
     let erasers: Vec<_> = brushes.iter().filter(|b| b.is_eraser).collect();
-    assert_eq!(erasers.len(), 2);
+    assert_eq!(erasers.len(), 3);
 }
 
 #[test]
@@ -288,7 +289,7 @@ fn fr702_taper_grain_modes_and_color_jitter() {
 fn fr701_library_override_reset_copy_groups_and_corrupt_fallback() {
     let dir = temp_dir("library");
     let mut lib = BrushLibrary::load(Some(&dir));
-    assert_eq!(lib.all_brushes().len(), 35);
+    assert_eq!(lib.all_brushes().len(), 39);
     let mut d = lib.get("builtin-sketch-01").unwrap();
     d.default_size = 12.0;
     lib.update(d).unwrap();
@@ -304,7 +305,7 @@ fn fr701_library_override_reset_copy_groups_and_corrupt_fallback() {
     let copy = lib.duplicate("builtin-sketch-01").unwrap();
     assert!(!copy.is_built_in);
     assert!(copy.uuid.starts_with("custom-"));
-    assert_eq!(lib.all_brushes().len(), 36);
+    assert_eq!(lib.all_brushes().len(), 40);
     let mut renamed = copy.clone();
     renamed.name = "我的铅笔".to_string();
     lib.update(renamed).unwrap();
@@ -313,14 +314,14 @@ fn fr701_library_override_reset_copy_groups_and_corrupt_fallback() {
     assert!(lib.assign_group(&copy.uuid, Some(&group.id)));
     assert!(lib.group_assignments_contains(&copy.uuid));
     assert!(lib.delete_custom(&copy.uuid));
-    assert_eq!(lib.all_brushes().len(), 35);
+    assert_eq!(lib.all_brushes().len(), 39);
     assert!(lib.data.group_assignments.get(&copy.uuid).is_none());
     assert!(lib.write_pack(&[], &dir.join("empty.conibrush")).is_err());
 
     let corrupt_path = dir.join("brush_library.json");
     fs::write(&corrupt_path, "{ not valid json").unwrap();
     let mut fallback = BrushLibrary::load(Some(&dir));
-    assert_eq!(fallback.all_brushes().len(), 35);
+    assert_eq!(fallback.all_brushes().len(), 39);
     assert!(fallback.load_error);
     assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), "{ not valid json");
     // Explicit save backs up the corrupt file instead of silently losing it.
@@ -443,7 +444,7 @@ fn fr704_pack_export_size_roundtrip_and_corruption_isolation() {
     fs::write(&p_trunc, &pack_bytes[..pack_bytes.len() / 2]).unwrap();
     assert!(fresh.import_pack(&p_trunc).is_err());
     assert_eq!(fresh.data, before);
-    assert_eq!(fresh.all_brushes().len(), 45);
+    assert_eq!(fresh.all_brushes().len(), 49);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&fresh_dir);
 }
@@ -452,7 +453,7 @@ fn fr704_pack_export_size_roundtrip_and_corruption_isolation() {
 fn qa_100_brushes_with_waveform_previews_load_time() {
     let mut lib = BrushLibrary::new_in_memory();
     for i in 0..65 {
-        let base = builtin_brushes()[i % 35].clone();
+        let base = builtin_brushes()[i % builtin_brushes().len()].clone();
         let mut copy = base;
         copy.uuid = format!("qa-custom-{:03}", i);
         copy.name = format!("QA 笔刷 {}", i);
@@ -460,7 +461,7 @@ fn qa_100_brushes_with_waveform_previews_load_time() {
         lib.data.custom_brushes.push(copy);
     }
     lib.normalize();
-    assert_eq!(lib.all_brushes().len(), 100);
+    assert_eq!(lib.all_brushes().len(), 104);
     let started = Instant::now();
     let json = lib.all_brushes_json();
     let elapsed = started.elapsed();

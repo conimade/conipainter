@@ -29,6 +29,7 @@ pub mod stylus;
 pub mod tile;
 pub mod viewport;
 pub mod watercolor;
+pub mod willow_brush;
 
 #[cfg(target_os = "android")]
 pub mod renderer;
@@ -62,3 +63,6 @@ mod tests_v09;
 
 #[cfg(test)]
 mod tests_v10;
+
+#[cfg(test)]
+mod tests_v102;
