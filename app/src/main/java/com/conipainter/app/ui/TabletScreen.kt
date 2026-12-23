@@ -173,6 +173,10 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
     ) {
         Box(Modifier.fillMaxSize()) {
             // ------------------------------------------------ left tool rail (64dp)
+            // The rail intentionally has no blockCanvasTouches(): consuming
+            // pointer events at Final pass on this ancestor broke verticalScroll
+            // drags. The scrollable column and its buttons cover the full rail
+            // and keep touches from reaching the canvas.
             val railScroll = rememberScrollState()
             Column(
                 Modifier
@@ -181,7 +185,6 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                     .fillMaxHeight()
                     .width(64.dp)
                     .background(CpColors.Panel)
-                    .blockCanvasTouches()
                     .navigationBarsPadding()
             ) {
                 // Explicit up/down buttons make the rail easy to scroll even
@@ -199,6 +202,16 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                         .padding(vertical = 4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
+                // Colour picker entry is the first item in the tool rail.
+                ColorBall(
+                    colorArgb = state.colorArgb,
+                    onClick = onColorBallClick,
+                    ui = ui,
+                    controller = controller
+                )
+                Spacer(Modifier.height(6.dp))
+                Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
+                Spacer(Modifier.height(4.dp))
                 ToolRailButton(Icons.Rounded.Brush, "笔刷库", state.tool == 0 && !ui.eyedropperMode) {
                     ui.eyedropperMode = false
                     ui.blenderPanelOpen = false
@@ -312,15 +325,7 @@ fun BoxWithConstraintsScope.TabletPainterScreen(
                     onClick = { ui.toggleSliderPopup(ActiveSlider.Stabilizer) },
                     modifier = Modifier.width(39.dp)
                 )
-                Spacer(Modifier.height(6.dp))
-                Box(Modifier.width(30.dp).height(1.dp).background(CpColors.Stroke))
-                Spacer(Modifier.height(8.dp))
-                ColorBall(
-                    colorArgb = state.colorArgb,
-                    onClick = onColorBallClick,
-                    ui = ui,
-                    controller = controller
-                )
+                Spacer(Modifier.height(4.dp))
                 }
                 RailScrollButton(
                     up = false,

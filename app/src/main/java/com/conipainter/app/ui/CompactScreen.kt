@@ -266,7 +266,9 @@ fun BoxWithConstraintsScope.CompactPainterScreen(
             .heightIn(max = (maxHeight - 120.dp).coerceAtLeast(120.dp))
             .clip(RoundedCornerShape(17.dp))
             .background(CpColors.PanelSoft)
-            .blockCanvasTouches()
+            // Do not wrap this scrollable column with blockCanvasTouches():
+            // its Final-pass consumption interferes with verticalScroll drags.
+            // The scrollable itself plus its buttons already block canvas touches.
             .verticalScroll(rememberScrollState())
             .padding(vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
