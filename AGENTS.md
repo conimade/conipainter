@@ -8,6 +8,38 @@
 - Prefer OpenCode built-in tools (`read`, `edit`, `write`, `glob`, `grep`) for file reading and searching instead of shell commands.
 - When shell commands are needed, use native PowerShell cmdlets (`Get-Content`, `Select-String`, `Get-ChildItem`, `Remove-Item -Recurse -Force`, `$env:VAR=...`).
 
+## PowerShell Environment Rules (`pwsh` 7+ vs. `powershell` 5.1)
+
+1. **Check the Host Version First**
+   - Always check `$PSVersionTable.PSVersion.Major` if environment behavior is uncertain.
+   - `pwsh.exe` = PowerShell 7+ (.NET Core / .NET 8+).
+   - `powershell.exe` = Windows PowerShell 5.1 (.NET Framework 4.x).
+
+2. **Syntax & Operators (Do NOT use PS 7+ syntax in PS 5.1)**
+   - **Ternary operator (`?:`)**: Supported in `pwsh` 7+, **syntax error** in 5.1. Use `if (...) { ... } else { ... }`.
+   - **Pipeline chain operators (`&&` and `||`)**: Supported in `pwsh` 7+, **invalid** in 5.1. Use `; if ($LASTEXITCODE -eq 0) { ... }` or `-ErrorAction Stop` with `try/catch`.
+   - **Null-coalescing (`??` and `??=`)**: Supported in `pwsh` 7+, **syntax error** in 5.1. Use `if ($null -eq $var) { ... }`.
+
+3. **File Encoding (Crucial for UTF-8 & Non-ASCII Characters)**
+   - **`pwsh` 7+**: Defaults to **UTF-8 without BOM** across `Out-File`, `Set-Content`, and `>`.
+   - **`powershell` 5.1**: Defaults to **UTF-16 LE** (`>` / `Out-File`) or **Windows ANSI/GBK** (`Set-Content`), and reads UTF-8 files without BOM as ANSI (causing garbled text).
+   - **Rule**: When writing scripts compatible with both, explicitly pass `-Encoding UTF8` (or use `[System.IO.File]::WriteAllText($path, $text, [System.Text.UTF8Encoding]::new($false))` for strict UTF-8 without BOM).
+
+4. **Cmdlet Parameter & Behavior Differences**
+   - **`Invoke-RestMethod` / `Invoke-WebRequest`**:
+     - In `powershell` 5.1, `Invoke-WebRequest` uses Internet Explorer's DOM parser unless `-UseBasicParsing` is passed (which fails in headless/Server Core environments). Always include `-UseBasicParsing` if 5.1 compatibility is needed.
+     - In `pwsh` 7+, HTTP errors throw an exception by default, and `-SkipHttpErrorCheck` is available (not in 5.1).
+   - **`ConvertFrom-Json`**:
+     - `-AsHashtable` exists in `pwsh` 7+ only; `powershell` 5.1 only outputs `PSCustomObject`.
+   - **`Get-ChildItem` / `Remove-Item`**:
+     - Symbolic links and junctions behave differently (`-FollowSymlink` and `-Depth` edge cases). In 5.1, `Remove-Item -Recurse` on directory junctions can traverse into target folders if not handled carefully.
+   - **`Start-Process`**:
+     - `-ArgumentList` in 5.1 struggles with empty strings or nested quotes compared to `pwsh` 7+.
+
+5. **Module & Execution Policy**
+   - `pwsh` 7+ and `powershell` 5.1 have **separate module paths** (`Documents\PowerShell\Modules` vs. `Documents\WindowsPowerShell\Modules`) and **separate `$PROFILE` paths**.
+   - Windows-only legacy modules (like older WMI `Get-WmiObject`) are removed in `pwsh` 7+; always prefer CIM cmdlets (`Get-CimInstance`), which work in both.
+
 
 ## 1. 执行纪律与防死循环规范（Execution Rules）
 
@@ -22,7 +54,7 @@
 1. **需求与架构设计**：阅读 `README.md` 与 `CHANGELOG.md`，确认当前版本（v1.0.2 / versionCode 12）的功能范围与架构边界，将其作为唯一真实来源（Source of Truth）。
 2. **开发与安全宪章**：阅读本文件（`AGENTS.md`），确认数据安全红线与技术栈约束。
 3. **原子化任务清单**：
-   - 若存在 `TASKS.md`，每次**仅领取 1 个未完成的 `[ ]` 任务**。完成编码并验证通过后，标记为 `[x]`，git commit 后再进入下一个任务。
+   - 若存在 `TASKS.md`，每次**仅领取 1 个未完成的 `[ ]` 任务**。完成编码并验证通过后，标记为 `[x]`，git commit 后再进入下一个任务。已经完成的任务移动到 archives 里面，然后从 TASKS.md 里面删除。
    - 在修复代码库中的问题后，阅读根目录下的 **[`PROBLEMS_REPORTS_SPEC.md`](./PROBLEMS_REPORTS_SPEC.md)**, 标准化地记录问题分析与修复过程。所有修复的问题都必须在 `problems/` 目录下生成对应的分析报告，以便于知识沉淀、代码审查和后续回溯。
 
 ## 3. 数据安全与持久化红线（最高优先级）
