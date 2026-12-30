@@ -3,6 +3,11 @@
 本文件是 AI Coding Agents（OpenCode / Claude Code / Cursor 等）在 ConiPainter 仓库工作的**最高优先级行为准则**。在编写、修改或删除任何代码、配置与脚本前，必须严格遵守以下条款。
 
 
+## Build & Toolchain Rules
+- **Cargo Wrapper (`mbx`)**: 本环境已配置 `mr-boxington` (`mbx`) 全局编译缓存垫片。`Get-Command cargo` 解析到 `mbx` 的 shim 路径属于**正常预期行为**，严禁将其视为损坏环境，也不要修改构建脚本去硬编码绕过它（如强行替换为 `~/.cargo/bin/cargo.exe`）。
+- 仅当直接执行 `cargo --version` 返回非零退出码时，才允许回退使用 `$HOME\.cargo\bin\cargo.exe`。
+
+
 ## Windows Shell Rules
 - Current OS is Windows , You can use ( `pwsh.exe`), if failed, then `powershell.exe`. Never generate Linux/POSIX commands (`grep`, `sed`, `awk`, `cat`, `head`, `tail`, `ls -la`, `rm -rf`, `export`, `which`).
 - Prefer OpenCode built-in tools (`read`, `edit`, `write`, `glob`, `grep`) for file reading and searching instead of shell commands.
