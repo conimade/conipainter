@@ -16,6 +16,19 @@ pub const SAMPLE_STRIDE: usize = 6;
 /// A tilt of 15 degrees or less keeps the regular tip shape.
 pub const TILT_THRESHOLD_RAD: f32 = 15.0 * std::f32::consts::PI / 180.0;
 
+/// Raw screen-space stylus sample with true event timing and azimuth before
+/// any viewport inverse transform (v1.0.3 FR-1031).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RawStylusSample {
+    pub screen_x: f32,
+    pub screen_y: f32,
+    pub pressure: f32,
+    pub tilt_rad: f32,
+    /// Stylus azimuth angle in screen coordinates (radians).
+    pub azimuth_rad: f32,
+    pub timestamp_ms: u64,
+}
+
 /// Rust mirror of the v0.5 packed stylus sample. Layout matches the JNI
 /// FloatArray contract exactly (6 f32 per sample).
 #[repr(C)]

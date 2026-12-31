@@ -1,5 +1,20 @@
+use crate::stylus::RawStylusSample;
 use glam::{Mat3, Mat4, Vec2, Vec4};
 use std::f32::consts::TAU;
+
+/// Screen-space stylus sample transformed into canvas space, including the
+/// viewport-rotation compensation for the stylus azimuth (v1.0.3 FR-1031).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TransformedSample {
+    pub canvas_x: f32,
+    pub canvas_y: f32,
+    pub pressure: f32,
+    pub tilt_rad: f32,
+    /// Azimuth in canvas space after subtracting the viewport rotation,
+    /// normalized to `[0, TAU)`.
+    pub canvas_azimuth_rad: f32,
+    pub timestamp_ms: u64,
+}
 
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 16.0;
@@ -25,6 +40,10 @@ pub struct Viewport {
     pub rotation: f32,
     pub pan_x: f32,
     pub pan_y: f32,
+    /// Canvas dimensions recorded by the last transform update so that
+    /// `screen_to_canvas_sample` can inverse-transform without extra inputs.
+    pub canvas_w: u32,
+    pub canvas_h: u32,
 }
 
 impl Default for Viewport {
@@ -36,6 +55,8 @@ impl Default for Viewport {
             rotation: 0.0,
             pan_x: 0.0,
             pan_y: 0.0,
+            canvas_w: 0,
+            canvas_h: 0,
         }
     }
 }
@@ -67,11 +88,18 @@ impl Viewport {
     }
 
     pub fn set_size(&mut self, view_w: f32, view_h: f32, canvas_w: u32, canvas_h: u32) {
+        self.canvas_w = canvas_w;
+        self.canvas_h = canvas_h;
         if view_w > 0.0 && view_h > 0.0 {
             self.view_w = view_w;
             self.view_h = view_h;
             self.clamp_pan(canvas_w, canvas_h);
         }
+    }
+
+    pub fn set_canvas_size(&mut self, canvas_w: u32, canvas_h: u32) {
+        self.canvas_w = canvas_w;
+        self.canvas_h = canvas_h;
     }
 
     /// Legacy v0.1 entry point: zoom + pan, rotation preserved.
@@ -90,6 +118,8 @@ impl Viewport {
         };
         self.pan_x = if pan_x.is_finite() { pan_x } else { 0.0 };
         self.pan_y = if pan_y.is_finite() { pan_y } else { 0.0 };
+        self.canvas_w = canvas_w;
+        self.canvas_h = canvas_h;
         self.clamp_pan(canvas_w, canvas_h);
     }
 
@@ -112,6 +142,8 @@ impl Viewport {
         };
         self.pan_x = if pan_x.is_finite() { pan_x } else { 0.0 };
         self.pan_y = if pan_y.is_finite() { pan_y } else { 0.0 };
+        self.canvas_w = canvas_w;
+        self.canvas_h = canvas_h;
         let snapped = self.apply_angle_snapping(rotation_rad);
         self.clamp_pan(canvas_w, canvas_h);
         snapped
@@ -191,6 +223,48 @@ impl Viewport {
         }
         let p = m.inverse().transform_point2(Vec2::new(sx, sy));
         (p.x, p.y)
+    }
+
+    /// Inverse-transforms a raw screen-space stylus sample into canvas space
+    /// using explicit canvas dimensions. Brush sizes stay in canvas logical
+    /// pixels, so no DPI-dependent scaling is applied here.
+    pub fn screen_to_canvas_sample_with(
+        &self,
+        raw: &RawStylusSample,
+        canvas_w: u32,
+        canvas_h: u32,
+    ) -> TransformedSample {
+        let (cx, cy) = self.screen_to_canvas(raw.screen_x, raw.screen_y, canvas_w, canvas_h);
+        let rotation = if self.rotation.is_finite() {
+            self.rotation
+        } else {
+            0.0
+        };
+        let azimuth = if raw.azimuth_rad.is_finite() {
+            raw.azimuth_rad
+        } else {
+            0.0
+        };
+        let canvas_azimuth_rad = (azimuth - rotation).rem_euclid(TAU);
+        TransformedSample {
+            canvas_x: cx,
+            canvas_y: cy,
+            pressure: raw.pressure,
+            tilt_rad: raw.tilt_rad,
+            canvas_azimuth_rad,
+            timestamp_ms: raw.timestamp_ms,
+        }
+    }
+
+    /// Convenience entry point using the canvas dimensions recorded by the
+    /// last transform update (`set_size` / `set_transform*`).
+    pub fn screen_to_canvas_sample(&self, raw: &RawStylusSample) -> TransformedSample {
+        let (w, h) = if self.canvas_w > 0 && self.canvas_h > 0 {
+            (self.canvas_w, self.canvas_h)
+        } else {
+            (1, 1)
+        };
+        self.screen_to_canvas_sample_with(raw, w, h)
     }
 
     pub fn canvas_to_screen(&self, cx: f32, cy: f32, canvas_w: u32, canvas_h: u32) -> (f32, f32) {

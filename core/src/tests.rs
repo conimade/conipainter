@@ -632,3 +632,46 @@ fn legacy_v01_autosave_migration_is_non_destructive() {
     assert!(project_v2::migrate_legacy_autosave(&dir).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+#[test]
+fn viewport_screen_to_canvas_sample_rotation_and_azimuth() {
+    use crate::stylus::RawStylusSample;
+    let canvas_w = 512u32;
+    let canvas_h = 512u32;
+    let canvas_pt = (173.25f32, 241.75f32);
+    let canvas_az = 0.7f32;
+    for deg in [0.0f32, 90.0, 135.0, 270.0] {
+        let rot_deg = deg.to_radians();
+        let rot = rot_deg.rem_euclid(std::f32::consts::TAU);
+        let mut vp = Viewport::default();
+        vp.set_size(1000.0, 800.0, canvas_w, canvas_h);
+        vp.set_transform_full(1.5, rot_deg, 37.5, -22.25, canvas_w, canvas_h);
+        assert!((vp.rotation - rot).abs() < 1e-5, "deg={deg}");
+
+        let (sx, sy) = vp.canvas_to_screen(canvas_pt.0, canvas_pt.1, canvas_w, canvas_h);
+        let raw = RawStylusSample {
+            screen_x: sx,
+            screen_y: sy,
+            pressure: 0.63,
+            tilt_rad: 0.41,
+            azimuth_rad: canvas_az + vp.rotation,
+            timestamp_ms: 12345,
+        };
+        let t = vp.screen_to_canvas_sample(&raw);
+        assert!((t.canvas_x - canvas_pt.0).abs() < 1e-4, "deg={deg} x={}", t.canvas_x);
+        assert!((t.canvas_y - canvas_pt.1).abs() < 1e-4, "deg={deg} y={}", t.canvas_y);
+        let expected_az = (canvas_az + vp.rotation - vp.rotation).rem_euclid(std::f32::consts::TAU);
+        assert!(
+            (t.canvas_azimuth_rad - expected_az).abs() < 1e-4,
+            "deg={deg} az={} exp={expected_az}",
+            t.canvas_azimuth_rad
+        );
+        assert_eq!(t.pressure, 0.63);
+        assert_eq!(t.tilt_rad, 0.41);
+        assert_eq!(t.timestamp_ms, 12345);
+
+        // Explicit-dimension variant matches the recorded-canvas variant.
+        let t2 = vp.screen_to_canvas_sample_with(&raw, canvas_w, canvas_h);
+        assert!((t2.canvas_x - t.canvas_x).abs() < 1e-6);
+        assert!((t2.canvas_azimuth_rad - t.canvas_azimuth_rad).abs() < 1e-6);
+    }
+}

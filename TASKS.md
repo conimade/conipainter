@@ -1,3 +1,79 @@
+
+# ConiPainter v1.0.3 原子开发任务清单 (TASKS)
+
+- **关联文档**：`./docs/v1.0.3/PRD.md`、`./docs/v1.0.3/TECH_SPEC.md`、`./AGENTS.md`
+- **执行规范**：
+  1. **单任务闭环**：每次仅认领并完成 1 个任务条目（`[ ]` → `[x]`），完成代码修改后必须运行 `cargo test --manifest-path core/Cargo.toml` 确保全绿。
+  2. **数据安全红线**：严禁修改 `.coniproj`（v4）与 `.conibrush`（v3）二进制格式；所有文件持久化必须使用“临时文件 → fsync → 原子重命名”；测试严禁触碰真实用户存储路径。
+
+## 阶段一：输入管线与视口坐标对齐（FR-1031）
+
+- [x] **T-103-01：实现带侧锋方位角旋转补偿的 `Viewport::screen_to_canvas_sample`**
+  - **涉及文件**：`core/src/viewport.rs`、`core/src/stylus.rs`
+  - **改动细节**：
+    1. 定义 `TransformedSample` 结构体，包含 `canvas_x`、`canvas_y`、`pressure`、`tilt_rad`、`canvas_azimuth_rad`、`timestamp_ms`。
+    2. 在 `Viewport` 中实现 `screen_to_canvas_sample(&self, raw: &RawStylusSample)`，在完成平移/缩放/旋转逆变换的同时，执行 `canvas_azimuth_rad = (raw.azimuth_rad - self.rotation_rad).rem_euclid(TAU)`。
+    3. 确保笔刷大小（Radius）在画布空间下与试画板逻辑像素比例一致，不受屏幕物理分辨率（DPI）异常放大/缩小影响。
+  - **验收与测试**：新增单元测试覆盖 0°、90°、135°、270° 画布旋转下的坐标与方位角逆变换精度（误差 < 1e-4）。
+
+- [ ] **T-103-02：修复 MotionEvent 历史采样乱序与防抖时间步长（Δt）归一化**
+  - **涉及文件**：`core/src/stabilizer.rs`、`core/src/jni_bridge.rs`、`core/src/engine.rs`
+  - **改动细节**：
+    1. 在批处理接收采样点入口增加时间戳单调性校验，过滤时间戳倒退或重复点，消除高刷新率屏幕下的折线/回头线。
+    2. 修改 `Stabilizer::update` 虚拟弹簧与 EMA 算法，引入真实时间步长 `dt_sec = ((ts - last_ts).clamp(1, 50) as f32) / 1000.0` 进行指数衰减归一化，确保 60Hz/120Hz 与试画板阻尼及收笔渐尖（Taper）长度一致。
+  - **验收与测试**：新增单元测试模拟 60Hz 与 120Hz 两种采样序列输入同一标准圆弧，断言两者的平滑轨迹与收笔渐尖长度偏差 < 1.0px。
+
+## 阶段二：跨 256×256 稀疏瓦片无缝光栅化与预乘校验（FR-1032）
+
+- [ ] **T-103-03：修复 Dab 跨 256×256 瓦片包围盒（AABB）与全局像素中心采样**
+  - **涉及文件**：`core/src/brush.rs`、`core/src/tile.rs`、`core/src/paper.rs`
+  - **改动细节**：
+    1. 重写单个 Dab 的受影响瓦片索引计算逻辑，使用 `div_euclid(256)` 精确计算 `tx_min..=tx_max` 与 `ty_min..=ty_max`（含负数越界安全钳制）。
+    2. 瓦片内局部像素 `(lx, ly)` 统一映射为全局像素中心 `px = (tx * 256 + lx) as f32 + 0.5`、`py = (ty * 256 + ly) as f32 + 0.5`，消除跨瓦片亚像素截断偏移。
+    3. 审计 `paper.rs` 纸纹采样入口，确保全部使用全局像素中心 `(px, py)` 计算世界 UV，禁止对瓦片局部坐标取模。
+  - **验收与测试**：新增跨 4 块瓦片交界点 `(256.0, 256.0)` 的大尺寸（200px）笔刷光栅化测试，校验接缝两侧像素连续无阶跃。
+
+- [ ] **T-103-04：全笔刷管线预乘 RGBA（Premultiplied Alpha）输出与混合审计**
+  - **涉及文件**：`core/src/brush.rs`、`core/src/watercolor.rs`、`core/src/blend.rs`
+  - **改动细节**：
+    1. 审计普通画笔、水彩沉积、混色涂抹及厚涂底色写入 Tile 的色彩输出，确保严格满足预乘不变量 `r <= a && g <= a && b <= a`。
+    2. 修复半透明边缘在低流量（Flow < 20%）多次叠加时因重复乘以 Alpha 导致的发黑/灰边问题。
+  - **验收与测试**：新增属性断言测试，对半透明红/蓝笔刷在透明与半透明背景上连续叠加 20 笔，校验输出无黑边且严格满足预乘不变量。
+
+## 阶段三：GPU 预测渲染与落盘瓦片对齐（FR-1033）
+
+- [ ] **T-103-05：对齐 InstancedDabBatcher 着色器与 CPU 瓦片光栅化衰减公式**
+  - **涉及文件**：`core/src/renderer.rs`、`core/src/brush.rs`
+  - **改动细节**：
+    1. 核对 36 字节 DabInstance 布局（`center`、`radii`、`angle`、`hardness`、`flow`、`color_rgba8`、`flags_grain`），确保传入的 `angle` 已包含视口方位角补偿。
+    2. 将 GLSL 片元着色器中的径向硬度衰减公式与 `brush.rs` 统一为 `falloff = 1.0 - smoothstep(hardness * 0.98, 1.0, d)`。
+    3. 确认预测 FBO 混合模式在普通模式下为 `GL_ONE, GL_ONE_MINUS_SRC_ALPHA`，橡皮模式下为 `GL_ZERO, GL_ONE_MINUS_SRC_ALPHA`。
+  - **验收与测试**：执行 `cargo check --target aarch64-linux-android`（若环境支持）及 CPU 端公式一致性单元测试，校验相同参数下两者输出衰减权重误差 <= 1/255。
+
+## 阶段四：笔刷工坊状态同步与回归测试（FR-1034 & FR-1035）
+
+- [ ] **T-103-06：打通笔刷工坊（Brush Studio）与主画布引擎单一数据源同步**
+  - **涉及文件**：`core/src/brush_studio.rs`、`core/src/engine.rs`、`app/src/main/java/com/conipainter/app/ui/BrushStudio.kt`
+  - **改动细节**：
+    1. 确保试画板与主画布共享完全相同的 `BrushDescriptor` 配置结构与光栅化核心逻辑。
+    2. 在笔刷工坊任意六维参数（笔尖、路径、动态、纸纹、湿边、色彩）或混色/水彩/厚涂开关变更及面板关闭时，触发 `EngineCommand::UpdateActiveBrush`，完整更新 Engine 当前激活笔刷与 GPU Uniform 缓存。
+  - **验收与测试**：新增状态同步单元测试，模拟在工坊修改纸纹开关、湿边浓度及压感曲线后，验证主画布读取到的 `active_brush` 配置与工坊 100% 一致。
+
+- [ ] **T-103-07：新增试画板 vs 主画布跨管线渲染一致性回归测试套件**
+  - **涉及文件**：`core/tests/preview_canvas_parity.rs`
+  - **改动细节**：
+    1. 构造涵盖“基础圆笔、2B 侧锋铅笔、颗粒水彩、半透明喷枪、厚涂猪鬃刷”的测试集。
+    2. 分别送入试画板虚拟画布（100% 缩放、0° 旋转）与跨越 4 块 256×256 瓦片的主画布（150% 缩放、37° 旋转），输入包含压感渐变与倾角变化的完整笔画序列。
+    3. 对主画布结果执行逆变换采样并与试画板输出逐像素比对，断言最大 RGBA 单通道误差 <= 2。
+  - **验收与测试**：运行 `cargo test --manifest-path core/Cargo.toml` 全部测试通过。
+
+- [ ] **T-103-08：更新版本号至 v1.0.3 并完善 CHANGELOG.md**
+  - **涉及文件**：`app/build.gradle.kts`、`README.md`、`CHANGELOG.md`
+  - **改动细节**：
+    1. 将 `versionName` 更新为 `"1.0.3"`，`versionCode` 递增为 `13`。
+    2. 在 `CHANGELOG.md` 中补充 v1.0.3 修复条目（跨瓦片光栅化对齐、旋转侧锋方位角补偿、防抖步长归一化、预测与落盘公式同源化、工坊参数同步闭环）。
+  - **验收与测试**：执行全量 `cargo test --manifest-path core/Cargo.toml` 验证无回归问题。
+
 # TASKS.md — ConiPainter 形式化验证与高可靠工程任务清单
 
 ## AI Coding Agent 执行协议（强制约束）
