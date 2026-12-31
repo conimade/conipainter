@@ -42,7 +42,7 @@
 
 ## 阶段三：GPU 预测渲染与落盘瓦片对齐（FR-1033）
 
-- [ ] **T-103-05：对齐 InstancedDabBatcher 着色器与 CPU 瓦片光栅化衰减公式**
+- [x] **T-103-05：对齐 InstancedDabBatcher 着色器与 CPU 瓦片光栅化衰减公式**
   - **涉及文件**：`core/src/renderer.rs`、`core/src/brush.rs`
   - **改动细节**：
     1. 核对 36 字节 DabInstance 布局（`center`、`radii`、`angle`、`hardness`、`flow`、`color_rgba8`、`flags_grain`），确保传入的 `angle` 已包含视口方位角补偿。

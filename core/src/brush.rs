@@ -41,6 +41,33 @@ impl Tool {
     }
 }
 
+/// GLSL-compatible `smoothstep(edge0, edge1, x)`.
+#[inline]
+pub fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = edge1 - edge0;
+    if denom.abs() <= f32::EPSILON {
+        return if x < edge0 { 0.0 } else { 1.0 };
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Shared radial hardness falloff used by both the CPU rasterizers and the
+/// GPU `InstancedDabBatcher` fragment shader:
+/// `falloff = 1.0 - smoothstep(hardness * 0.98, 1.0, d)` with `d` normalized
+/// ellipse distance (0 at the dab centre, 1 at the outer tip edge).
+#[inline]
+pub fn dab_falloff(d: f32, hardness: f32) -> f32 {
+    if !(d < 1.0) {
+        return 0.0;
+    }
+    if d <= 0.0 {
+        return 1.0;
+    }
+    let inner = (hardness.clamp(0.0, 1.0) * 0.98).min(0.98);
+    (1.0 - smoothstep_f32(inner, 1.0, d)).clamp(0.0, 1.0)
+}
+
 /// Enforces the premultiplied RGBA invariant `r <= a && g <= a && b <= a`
 /// after 8-bit rounding. Used by every rasterizer tile write.
 #[inline]

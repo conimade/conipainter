@@ -456,31 +456,97 @@ fn compile_program(gl: &glow::Context, vs_src: &str, fs_src: &str) -> Result<glo
 }
 
 
-// v0.7 FR-702 GPU InstancedDabBatcher: one glDrawArraysInstanced call for up
-// to 1500 dabs per frame. Per-instance layout is 36 bytes:
-//   [center_x, center_y, radius_x, radius_y, rotation_rad,
-//    premul_r, premul_g, premul_b, premul_a]
-pub const DAB_INSTANCE_FLOATS: usize = 9;
-pub const DAB_INSTANCE_BYTES: usize = 36;
+// v0.7 FR-702 / v1.0.3 FR-1033 GPU InstancedDabBatcher: one
+// glDrawArraysInstanced call for up to 1500 dabs per frame. The per-instance
+// layout is exactly 36 bytes, aligned with the CPU dab definition:
+//   0..8   center: [f32; 2]
+//   8..16  radii:  [f32; 2]
+//   16..20 angle:  f32 (radians, includes viewport azimuth compensation)
+//   20..24 hardness: f32 [0, 1]
+//   24..28 flow: f32 [0, 1]
+//   28..32 color_rgba8: u32 (little-endian premultiplied RGBA8)
+//   32..36 flags_grain: u32 (high 16 bits blend flags, low 16 grain penetration)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DabInstance {
+    pub center: [f32; 2],
+    pub radii: [f32; 2],
+    pub angle: f32,
+    pub hardness: f32,
+    pub flow: f32,
+    pub color_rgba8: u32,
+    pub flags_grain: u32,
+}
+pub const DAB_INSTANCE_BYTES: usize = std::mem::size_of::<DabInstance>();
+const _: [(); 36] = [(); DAB_INSTANCE_BYTES];
 pub const MAX_DAB_INSTANCES_PER_FRAME: usize = 1500;
+
+/// A single-offset 36-byte instance, retained for callers/tests that build
+/// instances as bytes/floats. New code should prefer `DabInstance`.
+pub const DAB_INSTANCE_FLOATS: usize = 9;
+
+impl DabInstance {
+    /// Builds a predicted-overlay instance from straight RGBA8 + alpha.
+    pub fn from_rgba8(
+        center: [f32; 2],
+        radii: [f32; 2],
+        angle: f32,
+        hardness: f32,
+        flow: f32,
+        rgba: [u8; 4],
+        flags_grain: u32,
+    ) -> Self {
+        let a = rgba[3] as u32;
+        let premul = |c: u8| -> u32 {
+            ((c as u32 * a + 127) / 255).min(a)
+        };
+        let r = premul(rgba[0]);
+        let g = premul(rgba[1]);
+        let b = premul(rgba[2]);
+        Self {
+            center,
+            radii,
+            angle,
+            hardness: hardness.clamp(0.0, 1.0),
+            flow: flow.clamp(0.0, 1.0),
+            color_rgba8: r | (g << 8) | (b << 16) | (a << 24),
+            flags_grain,
+        }
+    }
+}
 
 const INSTANCED_DAB_VS: &str = r#"#version 300 es
 layout(location = 0) in vec2 aUnit;
 layout(location = 1) in vec2 iCenter;
 layout(location = 2) in vec2 iRadii;
-layout(location = 3) in float iRotation;
-layout(location = 4) in vec4 iColor;
+layout(location = 3) in float iAngle;
+layout(location = 4) in float iHardness;
+layout(location = 5) in float iFlow;
+layout(location = 6) in uint iColorRgba8;
+layout(location = 7) in uint iFlagsGrain;
 uniform mat4 uMvp;
 out vec2 vLocal;
-out vec4 vColor;
+flat out vec4 vColor;
+flat out float vHardness;
+flat out float vFlow;
+flat out uint vFlagsGrain;
 void main() {
     vec2 local = aUnit * 2.0 - 1.0;
     vLocal = local;
-    vColor = iColor;
-    float c = cos(iRotation);
-    float s = sin(iRotation);
+    vHardness = clamp(iHardness, 0.0, 1.0);
+    vFlow = clamp(iFlow, 0.0, 1.0);
+    vFlagsGrain = iFlagsGrain;
+    vec4 c = vec4(
+        float(iColorRgba8 & 255u),
+        float((iColorRgba8 >> 8u) & 255u),
+        float((iColorRgba8 >> 16u) & 255u),
+        float((iColorRgba8 >> 24u) & 255u)
+    ) / 255.0;
+    vColor = vec4(c.rgb, c.a);
+    float cA = cos(iAngle);
+    float sA = sin(iAngle);
     vec2 axis = vec2(local.x * iRadii.x, local.y * iRadii.y);
-    vec2 canvasPos = iCenter + vec2(axis.x * c - axis.y * s, axis.x * s + axis.y * c);
+    vec2 canvasPos = iCenter + vec2(axis.x * cA - axis.y * sA, axis.x * sA + axis.y * cA);
     gl_Position = uMvp * vec4(canvasPos, 0.0, 1.0);
 }
 "#;
@@ -488,17 +554,20 @@ void main() {
 const INSTANCED_DAB_FS: &str = r#"#version 300 es
 precision highp float;
 in vec2 vLocal;
-in vec4 vColor;
+flat in vec4 vColor;
+flat in float vHardness;
+flat in float vFlow;
+flat in uint vFlagsGrain;
 out vec4 outColor;
 void main() {
-    float r2 = dot(vLocal, vLocal);
-    if (r2 >= 1.0) discard;
-    // Gaussian round tip matching texture-id 0 analytic profile.
-    float edge = exp(-3.5);
-    float g = exp(-3.5 * r2);
-    float a = clamp((g - edge) / (1.0 - edge), 0.0, 1.0);
-    if (a <= 0.001) discard;
-    outColor = vec4(vColor.rgb * a, vColor.a * a);
+    float d = length(vLocal);
+    if (d >= 1.0) discard;
+    float inner = min(clamp(vHardness, 0.0, 1.0) * 0.98, 0.98);
+    float falloff = 1.0 - smoothstep(inner, 1.0, d);
+    if (falloff <= 0.001) discard;
+    float alpha = clamp(falloff * clamp(vFlow, 0.0, 1.0) * vColor.a, 0.0, 1.0);
+    if (alpha <= 0.001) discard;
+    outColor = vec4(vColor.rgb * alpha, alpha);
 }
 "#;
 
@@ -532,22 +601,34 @@ impl InstancedDabBatcher {
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(inst_vbo));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &[0u8; 36], glow::DYNAMIC_DRAW);
             let stride = DAB_INSTANCE_BYTES as i32;
-            // location 1: center vec2
+            // location 1: center vec2 (offset 0)
             gl.enable_vertex_attrib_array(1);
             gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, stride, 0);
             gl.vertex_attrib_divisor(1, 1);
-            // location 2: radii vec2
+            // location 2: radii vec2 (offset 8)
             gl.enable_vertex_attrib_array(2);
             gl.vertex_attrib_pointer_f32(2, 2, glow::FLOAT, false, stride, 8);
             gl.vertex_attrib_divisor(2, 1);
-            // location 3: rotation float
+            // location 3: angle float (offset 16)
             gl.enable_vertex_attrib_array(3);
             gl.vertex_attrib_pointer_f32(3, 1, glow::FLOAT, false, stride, 16);
             gl.vertex_attrib_divisor(3, 1);
-            // location 4: premultiplied color vec4
+            // location 4: hardness float (offset 20)
             gl.enable_vertex_attrib_array(4);
-            gl.vertex_attrib_pointer_f32(4, 4, glow::FLOAT, false, stride, 20);
+            gl.vertex_attrib_pointer_f32(4, 1, glow::FLOAT, false, stride, 20);
             gl.vertex_attrib_divisor(4, 1);
+            // location 5: flow float (offset 24)
+            gl.enable_vertex_attrib_array(5);
+            gl.vertex_attrib_pointer_f32(5, 1, glow::FLOAT, false, stride, 24);
+            gl.vertex_attrib_divisor(5, 1);
+            // location 6: color_rgba8 uint (offset 28)
+            gl.enable_vertex_attrib_array(6);
+            gl.vertex_attrib_pointer_i32(6, 1, glow::UNSIGNED_INT, stride, 28);
+            gl.vertex_attrib_divisor(6, 1);
+            // location 7: flags_grain uint (offset 32)
+            gl.enable_vertex_attrib_array(7);
+            gl.vertex_attrib_pointer_i32(7, 1, glow::UNSIGNED_INT, stride, 32);
+            gl.vertex_attrib_divisor(7, 1);
             gl.bind_vertex_array(None);
             gl.bind_buffer(glow::ARRAY_BUFFER, None);
             Ok(Self {
@@ -566,7 +647,7 @@ impl InstancedDabBatcher {
         &self,
         gl: &glow::Context,
         mvp: &[f32; 16],
-        instances: &[[f32; DAB_INSTANCE_FLOATS]],
+        instances: &[DabInstance],
         is_eraser: bool,
     ) {
         let count = instances.len().min(MAX_DAB_INSTANCES_PER_FRAME);
@@ -1211,23 +1292,21 @@ impl Renderer {
             gl.clear(glow::COLOR_BUFFER_BIT);
             if !predicted.is_empty() {
                 let [pr, pg, pb, pa] = argb_to_rgba(predicted.color_argb);
-                let base_a = pa as f32 / 255.0;
-                let mut instances: Vec<[f32; DAB_INSTANCE_FLOATS]> = Vec::with_capacity(predicted.dabs.len());
+                let mut instances: Vec<DabInstance> = Vec::with_capacity(predicted.dabs.len());
                 for dab in &predicted.dabs {
                     let major = dab.radius.max(0.1);
                     let minor = (major * dab.aspect.clamp(0.05, 1.0)).max(0.05);
-                    let alpha = base_a * dab.opacity.clamp(0.0, 1.0);
-                    instances.push([
-                        dab.x,
-                        dab.y,
-                        major,
-                        minor,
+                    // Keep full color alpha in color_rgba8; flow carries the
+                    // per-dab opacity so the shader matches the CPU falloff.
+                    instances.push(DabInstance::from_rgba8(
+                        [dab.x, dab.y],
+                        [major, minor],
                         dab.angle_rad,
-                        (pr as f32 / 255.0) * alpha,
-                        (pg as f32 / 255.0) * alpha,
-                        (pb as f32 / 255.0) * alpha,
-                        alpha,
-                    ]);
+                        dab.hardness,
+                        dab.opacity.clamp(0.0, 1.0),
+                        [pr, pg, pb, pa],
+                        0,
+                    ));
                 }
                 self.dab_batcher.draw(gl, &mvp, &instances, false);
                 gl.disable(glow::BLEND);

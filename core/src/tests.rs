@@ -131,9 +131,10 @@ fn eraser_uses_dst_out() {
     doc.begin_stroke(Tool::Eraser, 30.0, 1.0, 0xFF000000, p).unwrap();
     doc.end_stroke().unwrap();
     assert_eq!(center_pixel(&doc), [0, 0, 0, 0]);
-    // A pixel inside the red disc but outside the eraser remains.
+    // A pixel inside the red disc (radius 30) but outside the eraser
+    // (radius 15) remains fully opaque under the smoothstep hardness edge.
     let tile = &doc.layers[1].tiles[&crate::tile::TileCoord::new(0, 0)].pixels;
-    let off = (128 * 256 + 155) * 4;
+    let off = (128 * 256 + 150) * 4;
     assert_eq!(&tile[off..off + 4], &[255, 0, 0, 255]);
     // Undo eraser restores red.
     doc.undo();
@@ -916,4 +917,39 @@ fn premultiplied_invariant_and_low_flow_multi_stroke_halo() {
         doc.end_stroke();
         check_doc(&doc, "legacy");
     }
+}
+
+#[test]
+fn dab_falloff_matches_glsl_smoothstep_formula_within_1_255() {
+    use crate::brush::dab_falloff;
+    // CPU mirror of the GLSL fragment computation:
+    //   inner = min(clamp(h,0,1)*0.98, 0.98)
+    //   falloff = 1.0 - smoothstep(inner, 1.0, d)
+    let glsl_falloff = |d: f32, h: f32| -> f32 {
+        if d >= 1.0 {
+            return 0.0;
+        }
+        let inner = (h.clamp(0.0, 1.0) * 0.98_f32).min(0.98);
+        let t = ((d - inner) / (1.0 - inner)).clamp(0.0, 1.0);
+        1.0 - t * t * (3.0 - 2.0 * t)
+    };
+    let mut max_diff = 0.0_f32;
+    for hi in 0..=20 {
+        let h = hi as f32 / 20.0;
+        for di in 0..=200 {
+            let d = di as f32 / 200.0;
+            let cpu = dab_falloff(d, h);
+            let gpu = glsl_falloff(d, h);
+            let diff = (cpu - gpu).abs();
+            max_diff = max_diff.max(diff);
+            assert!(diff <= 1.0 / 255.0, "h={h} d={d} cpu={cpu} gpu={gpu}");
+        }
+    }
+    assert!(max_diff <= 1.0 / 255.0);
+    // Boundary properties.
+    assert_eq!(dab_falloff(0.0, 0.8), 1.0);
+    assert_eq!(dab_falloff(1.0, 0.8), 0.0);
+    assert_eq!(dab_falloff(1.2, 0.8), 0.0);
+    // Higher hardness keeps a larger solid core.
+    assert!(dab_falloff(0.5, 0.9) > dab_falloff(0.5, 0.1));
 }

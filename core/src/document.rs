@@ -3,7 +3,7 @@ use crate::blender::{
     premul_from_argb, premul_to_straight_rgba, BlendSampleSource, BlendStrokeState,
     SampleAllLayersCache,
 };
-use crate::brush::{clamp_premul_pixel, Dab, StrokeInterpolator, StrokePoint, Tool};
+use crate::brush::{clamp_premul_pixel, dab_falloff, Dab, StrokeInterpolator, StrokePoint, Tool};
 use crate::brush_preset::{BrushId, BrushPreset};
 use crate::brush_studio::{
     dab_local_alpha_with, dab_texture_pixels, BrushDescriptor, V07Dab, V07StrokeGenerator,
@@ -2895,11 +2895,7 @@ fn stamp_dab(
     let cg = cg8 as f32;
     let cb = cb8 as f32;
 
-    let soft_gaussian = preset.id == BrushId::SoftAirbrush;
-    let gaussian_edge = (-3.5_f32).exp();
     let effective_hardness = (preset.hardness - tilt_map.softness).clamp(0.0, 1.0);
-    let hard_inner = (radius * effective_hardness).min(radius - aa).max(0.0);
-    let edge_norm = (radius + aa - hard_inner).max(1e-4);
     let wet_edge = preset.wet_edge_strength.clamp(0.0, 1.0);
     let grain = preset.grain_amount.clamp(0.0, 1.0);
     let flow = preset.flow.clamp(0.05, 1.0);
@@ -2968,14 +2964,7 @@ fn stamp_dab(
                         d2.sqrt()
                     };
                     let r = dist / radius;
-                    let mut coverage = if soft_gaussian {
-                        let g = (-3.5 * r * r).exp();
-                        ((g - gaussian_edge) / (1.0 - gaussian_edge)).clamp(0.0, 1.0)
-                    } else if dist <= hard_inner {
-                        1.0
-                    } else {
-                        ((radius + aa - dist) / edge_norm).clamp(0.0, 1.0)
-                    };
+                    let mut coverage = dab_falloff(r, effective_hardness);
                     if coverage <= 0.0 {
                         continue;
                     }
