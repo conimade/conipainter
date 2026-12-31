@@ -24,7 +24,9 @@ use crate::paper::{
     default_brush_grain, texture_for, BrushGrainParams, PaperConfig, PaperStroke, PaperTexture,
 };
 use crate::stylus::tilt_mapping;
-use crate::tile::{TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
+use crate::tile::{
+    global_pixel_center, tile_range_for_aabb, TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32,
+};
 use crate::willow_brush::{
     rasterize_polygon_coverage, rasterize_willow_preview, WillowBrushParams, WillowContourBuilder,
     WillowPreview,
@@ -2902,10 +2904,11 @@ fn stamp_dab(
     let flow = preset.flow.clamp(0.05, 1.0);
     let accumulates = preset.accumulates_flow();
 
-    let tx0 = min_x.div_euclid(TILE_SIZE_I32);
-    let tx1 = (max_x - 1).div_euclid(TILE_SIZE_I32);
-    let ty0 = min_y.div_euclid(TILE_SIZE_I32);
-    let ty1 = (max_y - 1).div_euclid(TILE_SIZE_I32);
+    let Some((tx0, ty0, tx1, ty1)) =
+        tile_range_for_aabb(min_x, min_y, max_x - 1, max_y - 1)
+    else {
+        return Vec::new();
+    };
     let mut touched = Vec::new();
 
     for ty in ty0..=ty1 {
@@ -2941,13 +2944,17 @@ fn stamp_dab(
                 .or_insert_with(|| vec![0u8; TILE_SIZE * TILE_SIZE]);
 
             for py in py0..py1 {
-                let dy = py as f32 + 0.5 - dab.y;
+                let ly = (py - oy) as usize;
+                let gy = global_pixel_center(ty, ly as i32);
+                let dy = gy - dab.y;
                 let dy2 = dy * dy;
                 if dy2 >= outer2 {
                     continue;
                 }
                 for px in px0..px1 {
-                    let dx = px as f32 + 0.5 - dab.x;
+                    let lx = (px - ox) as usize;
+                    let gx = global_pixel_center(tx, lx as i32);
+                    let dx = gx - dab.x;
                     let d2 = dx * dx + dy2;
                     if d2 >= outer2 {
                         continue;
@@ -2987,19 +2994,13 @@ fn stamp_dab(
                     // valleys (high mask). Uses the per-stroke paper snapshot.
                     if !is_eraser {
                         if let Some(paper) = &stroke.paper {
-                            let mask = paper.grain_mask_at(
-                                px as f32 + 0.5,
-                                py as f32 + 0.5,
-                                dab.pressure,
-                            );
+                            let mask = paper.grain_mask_at(gx, gy, dab.pressure);
                             coverage *= mask;
                         }
                     }
                     if coverage <= 0.001 {
                         continue;
                     }
-                    let lx = (px - ox) as usize;
-                    let ly = (py - oy) as usize;
                     let off = TileData::pixel_offset(lx, ly);
                     if alpha_locked {
                         let base_alpha = match &base_tile {
@@ -3153,10 +3154,11 @@ fn stamp_v07_dab(
     };
     let tex_slice = tex_arc.as_ref().map(|v| v.as_slice());
 
-    let tx0 = min_x.div_euclid(TILE_SIZE_I32);
-    let tx1 = (max_x - 1).div_euclid(TILE_SIZE_I32);
-    let ty0 = min_y.div_euclid(TILE_SIZE_I32);
-    let ty1 = (max_y - 1).div_euclid(TILE_SIZE_I32);
+    let Some((tx0, ty0, tx1, ty1)) =
+        tile_range_for_aabb(min_x, min_y, max_x - 1, max_y - 1)
+    else {
+        return Vec::new();
+    };
     let mut touched = Vec::new();
 
     for ty in ty0..=ty1 {
@@ -3188,13 +3190,17 @@ fn stamp_v07_dab(
             }
 
             for py in py0..py1 {
-                let dy = py as f32 + 0.5 - dab.y;
+                let ly = (py - oy) as usize;
+                let gy = global_pixel_center(ty, ly as i32);
+                let dy = gy - dab.y;
                 let dy2 = dy * dy;
                 if dy2 >= outer2 {
                     continue;
                 }
                 for px in px0..px1 {
-                    let dx = px as f32 + 0.5 - dab.x;
+                    let lx = (px - ox) as usize;
+                    let gx = global_pixel_center(tx, lx as i32);
+                    let dx = gx - dab.x;
                     let d2 = dx * dx + dy2;
                     if d2 >= outer2 {
                         continue;
@@ -3224,11 +3230,7 @@ fn stamp_v07_dab(
                     }
                     if dab.grain_enabled && !is_eraser {
                         if let Some(paper) = &stroke.paper {
-                            let mask = paper.grain_mask_at(
-                                px as f32 + 0.5,
-                                py as f32 + 0.5,
-                                dab.pressure,
-                            );
+                            let mask = paper.grain_mask_at(gx, gy, dab.pressure);
                             if dab.grain_blend_mode == 0 {
                                 // Height clip: light pressure catches peaks only.
                                 coverage *= mask;
@@ -3247,8 +3249,6 @@ fn stamp_v07_dab(
                     if cov_eff <= 0.001 {
                         continue;
                     }
-                    let lx = (px - ox) as usize;
-                    let ly = (py - oy) as usize;
                     let off = TileData::pixel_offset(lx, ly);
                     if alpha_locked {
                         let base_alpha = match &base_tile {
@@ -3375,13 +3375,17 @@ fn stamp_v07_dab(
                 let flatten = stroke.impasto_flatten;
                 let mut snapped = false;
                 for py in py0..py1 {
-                    let dy = py as f32 + 0.5 - dab.y;
+                    let ly = (py - oy) as usize;
+                    let gy = global_pixel_center(ty, ly as i32);
+                    let dy = gy - dab.y;
                     let dy2 = dy * dy;
                     if dy2 >= outer2 {
                         continue;
                     }
                     for px in px0..px1 {
-                        let dx = px as f32 + 0.5 - dab.x;
+                        let lx = (px - ox) as usize;
+                        let gx = global_pixel_center(tx, lx as i32);
+                        let dx = gx - dab.x;
                         let d2 = dx * dx + dy2;
                         if d2 >= outer2 {
                             continue;
@@ -3410,8 +3414,6 @@ fn stamp_v07_dab(
                             }
                             snapped = true;
                         }
-                        let lx = (px - ox) as usize;
-                        let ly = (py - oy) as usize;
                         let height_tile = layer.get_impasto_mut(coord);
                         apply_height_dab_pixel(
                             height_tile,

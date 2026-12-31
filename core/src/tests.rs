@@ -755,3 +755,52 @@ fn stabilizer_60hz_120hz_arc_and_taper_consistency() {
         taper120
     );
 }
+
+#[test]
+fn cross_tile_200px_dab_rasterizes_seamlessly_across_four_tiles() {
+    use crate::tile::{tile_range_for_aabb, TileCoord, TILE_SIZE};
+    assert_eq!(tile_range_for_aabb(-1, -1, 0, 0), Some((-1, -1, 0, 0)));
+    assert_eq!(tile_range_for_aabb(0, 0, 255, 255), Some((0, 0, 0, 0)));
+    assert_eq!(tile_range_for_aabb(256, 256, 256, 256), Some((1, 1, 1, 1)));
+
+    let mut doc = Document::new(512, 512, PAPER_WHITE);
+    doc.begin_stroke(
+        Tool::Brush,
+        200.0,
+        1.0,
+        0xFFFF0000,
+        StrokePoint { x: 256.0, y: 256.0, pressure: 1.0 },
+    )
+    .unwrap();
+    doc.end_stroke().unwrap();
+    let layer = doc
+        .layers
+        .iter()
+        .find(|l| l.id == doc.active_layer_id)
+        .unwrap();
+    for (tx, ty) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+        let coord = TileCoord::new(tx, ty);
+        let tile = layer.tiles.get(&coord).expect("all four seam tiles touched");
+        assert!(tile.pixels.chunks_exact(4).any(|p| p[3] > 0));
+    }
+    let px = |x: i32, y: i32| -> [u8; 4] {
+        let coord = TileCoord::new(x.div_euclid(TILE_SIZE as i32), y.div_euclid(TILE_SIZE as i32));
+        let lx = x.rem_euclid(TILE_SIZE as i32) as usize;
+        let ly = y.rem_euclid(TILE_SIZE as i32) as usize;
+        let tile = layer.tiles.get(&coord).unwrap();
+        let o = (ly * TILE_SIZE + lx) * 4;
+        [tile.pixels[o], tile.pixels[o + 1], tile.pixels[o + 2], tile.pixels[o + 3]]
+    };
+    // Symmetric around the 4-tile seam point (256, 256): no step or crack.
+    assert_eq!(px(255, 256)[3], px(256, 256)[3]);
+    assert_eq!(px(256, 255)[3], px(256, 256)[3]);
+    assert_eq!(px(255, 255)[3], px(256, 256)[3]);
+    assert!(px(256, 256)[3] > 200);
+    for i in 200..312 {
+        let a = px(i, 256)[3] as i32;
+        let b = px(i + 1, 256)[3] as i32;
+        assert!((a - b).abs() <= 8, "discontinuity at x={i}: {a} -> {b}");
+    }
+    // Pixel-centre mapping: solid interior pixel fully opaque.
+    assert_eq!(px(256, 256), [255, 0, 0, 255]);
+}

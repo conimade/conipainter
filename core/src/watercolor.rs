@@ -14,7 +14,7 @@
 use crate::layer::Layer;
 use crate::paper::{PaperConfig, PaperTexture};
 use serde::{Deserialize, Serialize};
-use crate::tile::{TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
+use crate::tile::{global_pixel_center, TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -665,12 +665,16 @@ pub fn stamp_watercolor_pixels(
             };
             let mut any = false;
             for py in py0..py1 {
-                let dy = py as f32 + 0.5 - dab.y;
+                let ly_local = (py - oy) as usize;
+                let gy = global_pixel_center(ty, ly_local as i32);
+                let dy = gy - dab.y;
                 if dy.abs() > outer {
                     continue;
                 }
                 for px in px0..px1 {
-                    let dx = px as f32 + 0.5 - dab.x;
+                    let lx_local = (px - ox) as usize;
+                    let gx = global_pixel_center(tx, lx_local as i32);
+                    let dx = gx - dab.x;
                     let u = dx * cos_a + dy * sin_a;
                     let v = -dx * sin_a + dy * cos_a;
                     let nx = u / radius_x;
@@ -692,8 +696,8 @@ pub fn stamp_watercolor_pixels(
                     if wet_cov <= 0.002 && cov <= 0.002 {
                         continue;
                     }
-                    let lx = (px - ox) as usize;
-                    let ly = (py - oy) as usize;
+                    let lx = lx_local;
+                    let ly = ly_local;
                     let i = ly * TILE_SIZE + lx;
                     wet.include_pixel(lx, ly);
                     let water_add = params.wetness * wet_cov;

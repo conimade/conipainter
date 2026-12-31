@@ -13,6 +13,33 @@ pub struct TileCoord {
     pub y: i32,
 }
 
+/// Global canvas pixel-center coordinate for a local pixel inside a tile.
+/// Rasterizers must use this instead of tile-local coordinates so sub-pixel
+/// sampling is continuous across 256x256 tile seams.
+#[inline]
+pub fn global_pixel_center(tile_index: i32, local: i32) -> f32 {
+    (tile_index * TILE_SIZE_I32 + local) as f32 + 0.5
+}
+
+/// Exact inclusive tile index range covering an axis-aligned canvas pixel
+/// rectangle (negative coordinates are handled safely via `div_euclid`).
+pub fn tile_range_for_aabb(
+    min_x: i32,
+    min_y: i32,
+    max_x_inclusive: i32,
+    max_y_inclusive: i32,
+) -> Option<(i32, i32, i32, i32)> {
+    if min_x > max_x_inclusive || min_y > max_y_inclusive {
+        return None;
+    }
+    Some((
+        min_x.div_euclid(TILE_SIZE_I32),
+        min_y.div_euclid(TILE_SIZE_I32),
+        max_x_inclusive.div_euclid(TILE_SIZE_I32),
+        max_y_inclusive.div_euclid(TILE_SIZE_I32),
+    ))
+}
+
 impl TileCoord {
     pub fn new(x: i32, y: i32) -> Self {
         Self { x, y }
