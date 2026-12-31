@@ -1329,6 +1329,17 @@ class EngineController {
         return ok
     }
 
+    /** v1.0.3 FR-1034: live single-source active brush sync from Brush Studio. */
+    fun updateActiveBrushJson(json: String): Boolean {
+        val ok = try {
+            ConiPainterJNI.nativeUpdateActiveBrushJson(json)
+        } catch (_: Throwable) {
+            false
+        }
+        if (ok) refresh()
+        return ok
+    }
+
     fun duplicateBrush(uuid: String): String? {
         val newUuid = try {
             ConiPainterJNI.nativeDuplicateBrush(uuid)

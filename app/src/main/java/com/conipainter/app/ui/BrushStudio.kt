@@ -1021,19 +1021,22 @@ private fun BrushStudioContent(
         val current = descriptor ?: run { ui.brushStudioOpen = false; return }
         if (cancelled) {
             val orig = original
-            if (importedDuringSession && orig != null) {
-                // Roll back the eager custom dab import performed by native.
+            if (orig != null) {
+                // Roll back live edits (and any eager custom dab import) so
+                // the engine active brush matches the original descriptor.
                 controller.updateBrushDescriptorJson(uuid, orig.toJson().toString())
             }
         } else {
             val before = original
             if (before != null && before.toJson().toString() == current.toJson().toString()) {
-                // No changes.
+                // No changes; still refresh active brush from studio descriptor.
+                controller.updateActiveBrushJson(current.toJson().toString())
             } else {
                 if (!controller.updateBrushDescriptorJson(uuid, current.toJson().toString())) {
                     Toast.makeText(context, "保存笔刷失败", Toast.LENGTH_SHORT).show()
                     return
                 }
+                controller.updateActiveBrushJson(current.toJson().toString())
             }
             if (controller.brushSelectedUuid == uuid || state.v07Active) {
                 controller.selectBrushUuid(uuid)
@@ -1041,6 +1044,11 @@ private fun BrushStudioContent(
         }
         controller.refreshBrushLibrary()
         ui.brushStudioOpen = false
+    }
+
+    val applyStudioDescriptor: (BrushDescriptorUi) -> Unit = { next ->
+        descriptor = next
+        controller.updateActiveBrushJson(next.toJson().toString())
     }
 
     if (!loaded || descriptor == null) {
@@ -1374,15 +1382,15 @@ private fun BrushStudioContent(
                                 else Toast.makeText(context, "无法读取当前画布", Toast.LENGTH_SHORT).show()
                             }
                         },
-                        onChange = { descriptor = it }
+                        onChange = applyStudioDescriptor
                     )
-                    1 -> PathTab(d, onChange = { descriptor = it })
-                    2 -> DynamicsTab(d, onChange = { descriptor = it })
-                    3 -> GrainTab(d, onChange = { descriptor = it })
-                    4 -> WetEdgeTab(d, onChange = { descriptor = it })
-                    5 -> ColorTab(d, onChange = { descriptor = it })
-                    6 -> BlendTab(d, onChange = { descriptor = it })
-                    else -> WillowTab(d, onChange = { descriptor = it })
+                    1 -> PathTab(d, onChange = applyStudioDescriptor)
+                    2 -> DynamicsTab(d, onChange = applyStudioDescriptor)
+                    3 -> GrainTab(d, onChange = applyStudioDescriptor)
+                    4 -> WetEdgeTab(d, onChange = applyStudioDescriptor)
+                    5 -> ColorTab(d, onChange = applyStudioDescriptor)
+                    6 -> BlendTab(d, onChange = applyStudioDescriptor)
+                    else -> WillowTab(d, onChange = applyStudioDescriptor)
                 }
             }
         }

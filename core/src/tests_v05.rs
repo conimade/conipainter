@@ -446,3 +446,70 @@ fn engine_v05_commands_update_snapshot_and_restore_eraser_tip() {
     engine::shutdown_engine();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn brush_studio_update_active_brush_syncs_single_source() {
+    use crate::brush_studio::BrushDescriptor;
+    let _guard = engine_test_lock().lock();
+    let dir = temp_dir("studio_sync");
+    engine::set_storage_dir(dir.to_string_lossy().to_string());
+    let doc = Document::new(256, 256, PAPER_WHITE);
+    engine::start_engine_with_doc(doc, None, "studio同步测试".to_string(), 0);
+
+    let uuid = "builtin-sketch-01".to_string();
+    assert!(engine::send_sync(|reply| EngineCmd::SelectBrushByUuid {
+        uuid: uuid.clone(),
+        reply
+    })
+    .unwrap_or(false));
+
+    let json = engine::send_sync(|reply| EngineCmd::QueryBrushDescriptorJson {
+        uuid: uuid.clone(),
+        reply,
+    })
+    .unwrap_or_default();
+    let mut desc = BrushDescriptor::from_json(&json).unwrap();
+    // Simulate Brush Studio edits across grain, wet edge and pressure curve.
+    desc.grain_enabled = true;
+    desc.grain_penetration = 0.77;
+    desc.wet_edge_strength = 0.64;
+    desc.wet_edge_width = 0.31;
+    desc.size_dynamics.pressure_weight = 0.91;
+    desc.size_dynamics.min_value = 0.18;
+    desc.opacity_dynamics.speed_weight = -0.42;
+    desc.sanitize();
+
+    assert!(engine::send_cmd(EngineCmd::UpdateActiveBrush(desc.clone())));
+    // Barrier: QueryActiveBrushJson is processed after UpdateActiveBrush.
+    let active_json = engine::send_sync(|reply| EngineCmd::QueryActiveBrushJson { reply })
+        .unwrap_or_default();
+    let active = BrushDescriptor::from_json(&active_json).unwrap();
+    let expected = BrushDescriptor::from_json(&desc.to_json()).unwrap();
+    assert_eq!(active, expected);
+    assert!(active.grain_enabled);
+    assert!((active.grain_penetration - 0.77).abs() < 1e-5);
+    assert!((active.wet_edge_strength - 0.64).abs() < 1e-5);
+    assert!((active.wet_edge_width - 0.31).abs() < 1e-5);
+    assert!((active.size_dynamics.pressure_weight - 0.91).abs() < 1e-5);
+    assert!((active.size_dynamics.min_value - 0.18).abs() < 1e-5);
+    assert!((active.opacity_dynamics.speed_weight + 0.42).abs() < 1e-5);
+
+    // JSON path used by Brush Studio finish also refreshes active_brush.
+    let mut second = active.clone();
+    second.wet_edge_strength = 0.12;
+    second.grain_enabled = false;
+    assert!(engine::send_sync(|reply| EngineCmd::UpdateBrushDescriptorJson {
+        uuid: uuid.clone(),
+        json: second.to_json(),
+        reply
+    })
+    .unwrap_or(false));
+    let active_json = engine::send_sync(|reply| EngineCmd::QueryActiveBrushJson { reply })
+        .unwrap_or_default();
+    let active2 = BrushDescriptor::from_json(&active_json).unwrap();
+    assert!(!active2.grain_enabled);
+    assert!((active2.wet_edge_strength - 0.12).abs() < 1e-5);
+
+    engine::shutdown_engine();
+    let _ = std::fs::remove_dir_all(&dir);
+}

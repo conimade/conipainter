@@ -206,6 +206,7 @@ object ConiPainterJNI {
     @JvmStatic external fun nativeGetBrushGroupsJson(): String?
     @JvmStatic external fun nativeGetBrushDescriptorJson(brushUuid: String): String?
     @JvmStatic external fun nativeUpdateBrushDescriptorJson(brushUuid: String, jsonPayload: String): Boolean
+    @JvmStatic external fun nativeUpdateActiveBrushJson(jsonPayload: String): Boolean
     @JvmStatic external fun nativeDuplicateBrush(brushUuid: String): String?
     @JvmStatic external fun nativeResetBuiltInBrush(brushUuid: String): Boolean
     @JvmStatic external fun nativeDeleteCustomBrush(brushUuid: String): Boolean

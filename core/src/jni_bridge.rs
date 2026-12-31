@@ -1286,6 +1286,22 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeUpda
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeUpdateActiveBrushJson(
+    mut env: JNIEnv,
+    _this: JObject,
+    json_payload: JString,
+) -> jboolean {
+    let Some(json) = path_from_jstring(&mut env, &json_payload) else {
+        return JNI_FALSE;
+    };
+    let Ok(desc) = crate::brush_studio::BrushDescriptor::from_json(&json) else {
+        return JNI_FALSE;
+    };
+    let queued = engine::send_cmd(EngineCmd::UpdateActiveBrush(desc));
+    jbool(queued)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeDuplicateBrush(
     mut env: JNIEnv,
     _this: JObject,

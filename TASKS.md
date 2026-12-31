@@ -52,7 +52,7 @@
 
 ## 阶段四：笔刷工坊状态同步与回归测试（FR-1034 & FR-1035）
 
-- [ ] **T-103-06：打通笔刷工坊（Brush Studio）与主画布引擎单一数据源同步**
+- [x] **T-103-06：打通笔刷工坊（Brush Studio）与主画布引擎单一数据源同步**
   - **涉及文件**：`core/src/brush_studio.rs`、`core/src/engine.rs`、`app/src/main/java/com/conipainter/app/ui/BrushStudio.kt`
   - **改动细节**：
     1. 确保试画板与主画布共享完全相同的 `BrushDescriptor` 配置结构与光栅化核心逻辑。
