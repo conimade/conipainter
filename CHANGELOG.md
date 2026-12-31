@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.0.3
+
+- **FR-1031 视口旋转换算与侧锋方位角补偿**：新增 `Viewport::screen_to_canvas_sample` 与 `TransformedSample`，在平移/缩放/旋转逆变换的同时将屏幕方位角补偿为画布方位角 `(azimuth - rotation).rem_euclid(TAU)`；笔刷尺寸保持画布逻辑像素，不受屏幕 DPI 影响。
+- **FR-1031 手写笔时间戳与防抖归一化**：批量采样入口新增时间戳单调性校验（兼容 6/7 float 旧/新封包），过滤倒退与重复点；`StrokeStabilizer` 引入真实 `dt`（1–50ms 夹取）与 60Hz 归一化子步插值，使 60Hz/120Hz 屏幕的平滑轨迹与收笔渐尖长度一致。
+- **FR-1032 跨 256×256 瓦片无缝光栅化**：Dab 受影响瓦片范围改用 `div_euclid(256)` 的精确 AABB；瓦片局部坐标统一映射为全局像素中心，纸纹采样全部基于全局世界坐标，消除跨瓦片接缝与亚像素台阶。
+- **FR-1032 预乘 RGBA 与低流量叠加修复**：普通画笔、水墨/水彩沉积、混色/厚涂及 Alpha 锁定写入统一钳制 `r,g,b <= a`，修复半透明笔刷低流量多次叠加的发黑/灰边现象。
+- **FR-1033 预测渲染与落盘公式同源化**：`InstancedDabBatcher` 对齐 36 字节 `DabInstance` 布局（`center`/`radii`/`angle`/`hardness`/`flow`/`color_rgba8`/`flags_grain`），CPU 与 GLSL 统一使用 `falloff = 1.0 - smoothstep(hardness * 0.98, 1.0, d)`，普通/橡皮 FBO 混合分别保持预乘 SrcOver 与 DstOut。
+- **FR-1034 笔刷工坊与主画布单一数据源同步**：新增 `EngineCmd::UpdateActiveBrush` 与 JNI `nativeUpdateActiveBrushJson`，笔刷工坊修改任意六维参数、混色/水彩/厚涂开关、面板完成或取消时实时同步激活笔刷、笔刷库、纸纹/柳叶/GPU 参数缓存，消除“预览已改、主画布仍旧”的不一致。
+- **FR-1035 试画板 vs 主画布回归测试套件**：新增 `core/tests/preview_canvas_parity.rs`，覆盖基础圆笔、2B 侧锋铅笔、颗粒水彩、半透明喷枪、厚涂猪鬃刷，在 100%/0° 试画板与 150%/37°、跨 4 块 256×256 瓦片主画布间执行逆变换逐像素比对，最大 RGBA 误差 ≤ 2。
+- **兼容性与版本**：`.coniproj`（v4）与 `.conibrush` 二进制布局保持不变；应用 versionCode 13 / versionName `1.0.3`，Rust crate 版本 `1.0.3`。
+
 ## v1.0.2
 
 - **FR-WL01 柳叶笔（Lasso Fill / Willow Leaf）实时闭合区域绘制**：任意姿态或徒手闭合轮廓在抬手时一次性反走样填充到当前图层，并作为单个写时复制（COW）撤销/重做记录提交；落笔拖动期间仅生成实时预览，不修改图层瓦片。

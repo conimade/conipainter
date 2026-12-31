@@ -67,7 +67,7 @@
     3. 对主画布结果执行逆变换采样并与试画板输出逐像素比对，断言最大 RGBA 单通道误差 <= 2。
   - **验收与测试**：运行 `cargo test --manifest-path core/Cargo.toml` 全部测试通过。
 
-- [ ] **T-103-08：更新版本号至 v1.0.3 并完善 CHANGELOG.md**
+- [x] **T-103-08：更新版本号至 v1.0.3 并完善 CHANGELOG.md**
   - **涉及文件**：`app/build.gradle.kts`、`README.md`、`CHANGELOG.md`
   - **改动细节**：
     1. 将 `versionName` 更新为 `"1.0.3"`，`versionCode` 递增为 `13`。
