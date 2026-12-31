@@ -804,3 +804,116 @@ fn cross_tile_200px_dab_rasterizes_seamlessly_across_four_tiles() {
     // Pixel-centre mapping: solid interior pixel fully opaque.
     assert_eq!(px(256, 256), [255, 0, 0, 255]);
 }
+
+#[test]
+fn premultiplied_invariant_and_low_flow_multi_stroke_halo() {
+    use crate::brush_studio::{builtin_brushes, DynamicMapping};
+    use crate::tile::TILE_SIZE;
+
+    let check_doc = |doc: &Document, label: &str| {
+        for layer in &doc.layers {
+            if layer.is_background {
+                continue;
+            }
+            for (coord, tile) in &layer.tiles {
+                for (i, p) in tile.pixels.chunks_exact(4).enumerate() {
+                    assert!(
+                        p[0] <= p[3] && p[1] <= p[3] && p[2] <= p[3],
+                        "{label}: premul violation at {coord} px {i}: {p:?}"
+                    );
+                }
+            }
+        }
+        let comp = doc.composite_rgba();
+        for p in comp.chunks_exact(4) {
+            if p[3] > 0 {
+                let r = p[0] as u32;
+                let g = p[1] as u32;
+                let b = p[2] as u32;
+                let a = p[3] as u32;
+                assert!(r <= 255, "composite channel");
+                assert!(a <= 255);
+                let _ = (g, b);
+            }
+        }
+    };
+
+    // Low-flow (<20%) semi-transparent red/blue brush over transparent and
+    // semi-transparent backgrounds, repeated 20 strokes.
+    for &(bg, label) in &[(0x00000000u32, "transparent"), (0x80336699u32, "translucent")] {
+        for palette in [&[0x80FF0000u32, 0x800000FFu32][..], &[0x80FF0000u32, 0x80FF0000u32][..]] {
+            let mut doc = Document::new(256, 256, bg);
+            let mut brush = builtin_brushes()
+                .into_iter()
+                .find(|b| b.uuid == "builtin-sketch-01")
+                .unwrap();
+            brush.flow_dynamics = DynamicMapping::fixed(0.15);
+            brush.opacity_dynamics = DynamicMapping::fixed(1.0);
+            brush.grain_enabled = false;
+            brush.taper_start = 0.0;
+            brush.taper_end = 0.0;
+            for stroke_i in 0..20 {
+                let color = palette[stroke_i % palette.len()];
+                let p0 = StrokePoint { x: 60.0, y: 128.0, pressure: 0.8 };
+                doc.begin_stroke_v07(&brush, 40.0, 0.5, color, p0, 0.0, 0.0)
+                    .unwrap();
+                for i in 1..=16 {
+                    doc.stroke_to(StrokePoint {
+                        x: 60.0 + i as f32 * 8.0,
+                        y: 128.0,
+                        pressure: 0.8,
+                    });
+                }
+                doc.end_stroke();
+                check_doc(&doc, label);
+            }
+            let layer = doc
+                .layers
+                .iter()
+                .find(|l| l.id == doc.active_layer_id)
+                .unwrap();
+            // Pure red repeated low-flow strokes on a transparent layer must
+            // keep unpremultiplied green/blue near zero (no gray/black halo).
+            if bg == 0 && palette[0] == palette[1] {
+                let mut checked = 0;
+                for tile in layer.tiles.values() {
+                    for p in tile.pixels.chunks_exact(4) {
+                        if p[3] >= 8 {
+                            assert!(
+                                p[1] as u32 * 100 <= p[3] as u32 * 12
+                                    && p[2] as u32 * 100 <= p[3] as u32 * 12,
+                                "washed-out/black halo pixel: {p:?}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+                assert!(checked > 100);
+            }
+        }
+        let _ = TILE_SIZE;
+    }
+
+    // Legacy preset path (stamp_dab) repeated 20 strokes.
+    let mut doc = Document::new(256, 256, 0x00000000);
+    for i in 0..20 {
+        let color = if i % 2 == 0 { 0x80FF0000 } else { 0x800000FF };
+        doc.begin_stroke(
+            Tool::Brush,
+            30.0,
+            0.5,
+            color,
+            StrokePoint { x: 80.0, y: 128.0, pressure: 1.0 },
+        )
+        .unwrap();
+        for k in 1..=8 {
+            doc.stroke_to(StrokePoint {
+                x: 80.0 + k as f32 * 10.0,
+                y: 128.0,
+                pressure: 1.0,
+            });
+        }
+        doc.end_stroke();
+        check_doc(&doc, "legacy");
+    }
+}

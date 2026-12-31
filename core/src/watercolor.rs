@@ -14,6 +14,7 @@
 use crate::layer::Layer;
 use crate::paper::{PaperConfig, PaperTexture};
 use serde::{Deserialize, Serialize};
+use crate::brush::clamp_premul_pixel;
 use crate::tile::{global_pixel_center, TileCoord, TileData, TILE_SIZE, TILE_SIZE_I32};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -449,12 +450,14 @@ pub fn composite_pixel_premul(dst: [u8; 4], src: [u8; 4]) -> [u8; 4] {
     let g = src[1] as u32 + (dst[1] as u32 * inv + 127) / 255;
     let b = src[2] as u32 + (dst[2] as u32 * inv + 127) / 255;
     let a = sa + (dst[3] as u32 * inv + 127) / 255;
-    [
+    let mut out = [
         r.min(255) as u8,
         g.min(255) as u8,
         b.min(255) as u8,
         a.min(255) as u8,
-    ]
+    ];
+    clamp_premul_pixel(&mut out);
+    out
 }
 
 /// Composites a premultiplied wet RGBA buffer over a premultiplied dry buffer.
@@ -477,6 +480,7 @@ pub fn composite_wet_over_dry(wet: &[u8], dry: &mut [u8]) {
         d[1] = (w[1] as u32 + (d[1] as u32 * inv + 127) / 255).min(255) as u8;
         d[2] = (w[2] as u32 + (d[2] as u32 * inv + 127) / 255).min(255) as u8;
         d[3] = (sa + (d[3] as u32 * inv + 127) / 255).min(255) as u8;
+        clamp_premul_pixel(d);
     }
 }
 

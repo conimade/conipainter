@@ -3,7 +3,7 @@ use crate::blender::{
     premul_from_argb, premul_to_straight_rgba, BlendSampleSource, BlendStrokeState,
     SampleAllLayersCache,
 };
-use crate::brush::{Dab, StrokeInterpolator, StrokePoint, Tool};
+use crate::brush::{clamp_premul_pixel, Dab, StrokeInterpolator, StrokePoint, Tool};
 use crate::brush_preset::{BrushId, BrushPreset};
 use crate::brush_studio::{
     dab_local_alpha_with, dab_texture_pixels, BrushDescriptor, V07Dab, V07StrokeGenerator,
@@ -1704,6 +1704,7 @@ impl Document {
                                 p[3] = (255.0 * sa + p[3] as f32 * inv + 0.5)
                                     .clamp(0.0, 255.0) as u8;
                             }
+                            clamp_premul_pixel(p);
                         }
                         if impasto_depth > 0.0 {
                             if !stroke.impasto_before.contains_key(&coord) {
@@ -3066,6 +3067,7 @@ fn stamp_dab(
                         p[2] = (cb * a + base[2] as f32 * inv + 0.5).min(255.0) as u8;
                         p[3] = (255.0 * a + base[3] as f32 * inv + 0.5).min(255.0) as u8;
                     }
+                    clamp_premul_pixel(p);
                 }
             }
 
@@ -3291,6 +3293,7 @@ fn stamp_v07_dab(
                                 p[3] = (c[3] * a + p[3] as f32 * inv + 0.5)
                                     .clamp(0.0, 255.0) as u8;
                             }
+                            clamp_premul_pixel(p);
                             continue;
                         }
                         let inv = 1.0 - a;
@@ -3317,6 +3320,7 @@ fn stamp_v07_dab(
                                 .clamp(0.0, 255.0) as u8;
                             p[3] = (255.0 * a + p[3] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
                         }
+                        clamp_premul_pixel(p);
                     } else {
                         let mask_tile = stroke
                             .mask
@@ -3361,6 +3365,7 @@ fn stamp_v07_dab(
                             p[2] = (cb8 as f32 * a + base[2] as f32 * inv + 0.5).min(255.0) as u8;
                             p[3] = (255.0 * a + base[3] as f32 * inv + 0.5).min(255.0) as u8;
                         }
+                        clamp_premul_pixel(p);
                     }
                 }
             }

@@ -41,6 +41,40 @@ impl Tool {
     }
 }
 
+/// Enforces the premultiplied RGBA invariant `r <= a && g <= a && b <= a`
+/// after 8-bit rounding. Used by every rasterizer tile write.
+#[inline]
+pub fn clamp_premul_pixel(p: &mut [u8]) {
+    if p.len() < 4 {
+        return;
+    }
+    let a = p[3];
+    p[0] = p[0].min(a);
+    p[1] = p[1].min(a);
+    p[2] = p[2].min(a);
+}
+
+/// Premultiplied Porter-Duff SourceOver for 8-bit tile pixels.
+#[inline]
+pub fn source_over_premul_pixel(
+    dst: &mut [u8],
+    sr: f32,
+    sg: f32,
+    sb: f32,
+    sa: f32,
+) {
+    if dst.len() < 4 {
+        return;
+    }
+    let inv = 1.0 - sa;
+    let a = (255.0 * sa + dst[3] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+    dst[0] = (sr * sa + dst[0] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+    dst[1] = (sg * sa + dst[1] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+    dst[2] = (sb * sa + dst[2] as f32 * inv + 0.5).clamp(0.0, 255.0) as u8;
+    dst[3] = a;
+    clamp_premul_pixel(dst);
+}
+
 /// One raw input sample in canvas coordinates.
 #[derive(Debug, Clone, Copy)]
 pub struct StrokePoint {
