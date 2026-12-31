@@ -59,7 +59,7 @@ class PainterSurfaceView(
         private const val QUICK_PINCH_RATIO = 0.25f
         private const val SNAP_THRESHOLD_DEG = 2.5f
         // --- v0.5 ---
-        private const val SAMPLE_STRIDE = 6
+        private const val SAMPLE_STRIDE = 7
         private const val STYLUS_COOLDOWN_MS = 350L
         private const val FOUR_FINGER_TAP_MS = 250L
         private const val LAYOUT_TMP_FLOATS = 6 * 64
@@ -335,7 +335,8 @@ class PainterSurfaceView(
         pressure: Float,
         tilt: Float,
         orientation: Float,
-        predicted: Boolean
+        predicted: Boolean,
+        timestampMs: Long
     ) {
         val b = slot * SAMPLE_STRIDE
         out[b] = x
@@ -344,6 +345,7 @@ class PainterSurfaceView(
         out[b + 3] = tilt
         out[b + 4] = orientation
         out[b + 5] = if (predicted) 1f else 0f
+        out[b + 6] = timestampMs.toFloat()
     }
 
     /** Appends one forward-predicted sample (FR-501) at the end of the packed batch. */
@@ -398,7 +400,7 @@ class PainterSurfaceView(
             curOrient
         }
         if (slot * SAMPLE_STRIDE + SAMPLE_STRIDE > out.size) return false
-        putSample(out, slot, x, y, pressure, tilt, orient, true)
+        putSample(out, slot, x, y, pressure, tilt, orient, true, event.eventTime)
         return true
     }
 
@@ -424,7 +426,7 @@ class PainterSurfaceView(
         resetPredictor()
         recordPredictor(event)
         val out = FloatArray(SAMPLE_STRIDE)
-        putSample(out, 0, x, y, pressureOf(event, index), tilt, orient, false)
+        putSample(out, 0, x, y, pressureOf(event, index), tilt, orient, false, event.eventTime)
         controller.sendStylusBatch(ACTION_DOWN, out, 1, eraser)
         refreshStylusUi()
     }
@@ -445,7 +447,8 @@ class PainterSurfaceView(
                 p,
                 stylusTilt(event, index, h),
                 stylusOrientation(event, index, h),
-                false
+                false,
+                event.getHistoricalEventTime(h)
             )
             count++
         }
@@ -459,7 +462,8 @@ class PainterSurfaceView(
             pressureOf(event, index),
             stylusTilt(event, index, -1),
             stylusOrientation(event, index, -1),
-            false
+            false,
+            event.eventTime
         )
         count++
         recordPredictor(event)
@@ -490,7 +494,8 @@ class PainterSurfaceView(
             pressureOf(event, index),
             stylusTilt(event, index, -1),
             stylusOrientation(event, index, -1),
-            false
+            false,
+            event.eventTime
         )
         recordPredictor(event)
         controller.sendStylusBatch(ACTION_UP, out, 1, activeIsEraserTip)

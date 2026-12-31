@@ -13,6 +13,8 @@ use std::path::Path;
 /// Number of f32 values per sample in the packed JNI FloatArray:
 /// screen_x, screen_y, pressure, tilt_rad, orientation_rad, is_predicted.
 pub const SAMPLE_STRIDE: usize = 6;
+/// v1.0.3 packed layout: legacy 6 fields plus timestamp_ms in milliseconds.
+pub const TIMED_SAMPLE_STRIDE: usize = 7;
 /// A tilt of 15 degrees or less keeps the regular tip shape.
 pub const TILT_THRESHOLD_RAD: f32 = 15.0 * std::f32::consts::PI / 180.0;
 
@@ -86,6 +88,55 @@ pub fn parse_packed_samples(packed: &[f32], sample_count: usize) -> Vec<StylusSa
             }
             .sanitize(),
         );
+    }
+    out
+}
+
+/// Stylus sample paired with its event timestamp (v1.0.3 FR-1031/1032).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimedStylusSample {
+    pub sample: StylusSample,
+    pub timestamp_ms: u64,
+}
+
+/// Parses the v1.0.3 packed layout (7 floats per sample, last field is the
+/// event timestamp in milliseconds). Real samples with non-monotonic or
+/// duplicate timestamps inside the batch are dropped; predicted samples are
+/// kept untouched.
+pub fn parse_packed_timed_samples(packed: &[f32], sample_count: usize) -> Vec<TimedStylusSample> {
+    let available = packed.len() / TIMED_SAMPLE_STRIDE;
+    let count = sample_count.min(available);
+    let mut out = Vec::with_capacity(count);
+    let mut last_real_ts: Option<u64> = None;
+    for i in 0..count {
+        let b = i * TIMED_SAMPLE_STRIDE;
+        let sample = StylusSample {
+            screen_x: packed[b],
+            screen_y: packed[b + 1],
+            pressure: packed[b + 2],
+            tilt_rad: packed[b + 3],
+            orientation_rad: packed[b + 4],
+            is_predicted: packed[b + 5] >= 0.5,
+        }
+        .sanitize();
+        let ts_raw = packed[b + 6];
+        let timestamp_ms = if ts_raw.is_finite() && ts_raw > 0.0 {
+            ts_raw.round() as u64
+        } else {
+            0
+        };
+        if !sample.is_predicted {
+            if let Some(last) = last_real_ts {
+                if timestamp_ms <= last {
+                    continue;
+                }
+            }
+            last_real_ts = Some(timestamp_ms);
+        }
+        out.push(TimedStylusSample {
+            sample,
+            timestamp_ms,
+        });
     }
     out
 }

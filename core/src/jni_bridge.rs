@@ -993,8 +993,8 @@ fn read_float_array(env: &mut JNIEnv, arr: &JFloatArray, max_len: usize) -> Vec<
 }
 
 /// FR-501: batched historical + predicted stylus samples.
-/// packedSamples holds 6 f32 per sample: x, y, pressure, tilt, orientation,
-/// isPredicted.
+/// v1.0.3 accepts 7 f32 per sample (legacy 6 fields plus timestamp_ms) and
+/// remains backward-compatible with the legacy 6-float packed array.
 #[no_mangle]
 pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeOnStylusBatchEvent(
     mut env: JNIEnv,
@@ -1004,14 +1004,26 @@ pub extern "system" fn Java_com_conipainter_app_engine_ConiPainterJNI_nativeOnSt
     sample_count: jint,
     is_eraser_tip: jboolean,
 ) {
+    use crate::stylus::{parse_packed_samples, parse_packed_timed_samples, TIMED_SAMPLE_STRIDE};
     let count = sample_count.max(0) as usize;
-    let floats = read_float_array(&mut env, &packed_samples, count * crate::stylus::SAMPLE_STRIDE);
-    let samples = crate::stylus::parse_packed_samples(&floats, count);
-    let _ = engine::send_cmd(EngineCmd::StylusBatch {
-        action: action.clamp(0, 3) as u8,
-        samples,
-        is_eraser_tip: is_eraser_tip != JNI_FALSE,
-    });
+    let floats = read_float_array(&mut env, &packed_samples, count * TIMED_SAMPLE_STRIDE);
+    let action = action.clamp(0, 3) as u8;
+    let eraser = is_eraser_tip != JNI_FALSE;
+    if count > 0 && floats.len() >= count * TIMED_SAMPLE_STRIDE {
+        let samples = parse_packed_timed_samples(&floats, count);
+        let _ = engine::send_cmd(EngineCmd::StylusBatchTimed {
+            action,
+            samples,
+            is_eraser_tip: eraser,
+        });
+    } else {
+        let samples = parse_packed_samples(&floats, count);
+        let _ = engine::send_cmd(EngineCmd::StylusBatch {
+            action,
+            samples,
+            is_eraser_tip: eraser,
+        });
+    }
 }
 
 /// FR-504: hover cursor position / tilt state. Disabled cursors are simply

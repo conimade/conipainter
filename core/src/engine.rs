@@ -22,7 +22,7 @@ use crate::stabilizer::StrokeStabilizer;
 use crate::stylus::{
     android_orientation_to_screen_angle, hover_cursor_geometry, load_stylus_settings,
     save_stylus_settings_atomic, screen_angle_to_canvas_angle, tilt_mapping, PredictedDab,
-    PredictedOverlay, PressureCurveLUT, StylusSample, StylusSettings,
+    PredictedOverlay, PressureCurveLUT, StylusSample, StylusSettings, TimedStylusSample,
 };
 use crate::tile::TileCoord;
 use crate::viewport::Viewport;
@@ -148,6 +148,13 @@ pub enum EngineCmd {
     StylusBatch {
         action: u8,
         samples: Vec<StylusSample>,
+        is_eraser_tip: bool,
+    },
+    /// v1.0.3: time-stamped stylus batch used for dt-normalized stabilization
+    /// and monotonic timestamp validation.
+    StylusBatchTimed {
+        action: u8,
+        samples: Vec<TimedStylusSample>,
         is_eraser_tip: bool,
     },
     /// FR-504: hover cursor state (screen coordinates, radians).
@@ -625,6 +632,8 @@ struct EngineState {
     hover_tilt_rad: f32,
     hover_orientation_rad: f32,
     predicted: PredictedOverlay,
+    /// Last accepted real stylus sample timestamp (monotonic validation).
+    stylus_last_ts_ms: Option<u64>,
     /// Previous (preset, tool) while a flipped eraser tip is active.
     eraser_tip_override: Option<(BrushId, Tool)>,
     // v0.6 paper console preview cache
@@ -1297,7 +1306,13 @@ impl EngineState {
 
     /// Shared stroke-start path for touch and stylus real samples. Uses the
     /// v0.7 Brush Studio descriptor when active, otherwise legacy presets.
-    fn begin_engine_stroke(&mut self, point: StrokePoint, tilt: f32, angle: f32) {
+    fn begin_engine_stroke(
+        &mut self,
+        point: StrokePoint,
+        tilt: f32,
+        angle: f32,
+        timestamp_ms: Option<u64>,
+    ) {
         let preset = *self.brushes.selected().preset();
         let stab_level = if self.v07_active || preset.id != BrushId::GPen {
             self.doc.stabilizer_level
@@ -1305,7 +1320,12 @@ impl EngineState {
             0.0
         };
         self.stabilizer.set_level(stab_level);
-        let (sp, spr) = self.stabilizer.begin(Vec2::new(point.x, point.y), point.pressure);
+        let (sp, spr) = match timestamp_ms {
+            Some(ts) => self
+                .stabilizer
+                .begin_at(Vec2::new(point.x, point.y), point.pressure, ts),
+            None => self.stabilizer.begin(Vec2::new(point.x, point.y), point.pressure),
+        };
         let filtered = StrokePoint {
             x: sp.x,
             y: sp.y,
@@ -1387,6 +1407,7 @@ impl EngineState {
         point: StrokePoint,
         tilt_rad: f32,
         canvas_angle_rad: f32,
+        timestamp_ms: Option<u64>,
     ) {
         let tilt = if tilt_rad.is_finite() {
             tilt_rad.clamp(0.0, std::f32::consts::FRAC_PI_2)
@@ -1425,13 +1446,18 @@ impl EngineState {
             if action == 2 || action == 3 {
                 return;
             }
-            self.begin_engine_stroke(point, tilt, angle);
+            self.begin_engine_stroke(point, tilt, angle, timestamp_ms);
             return;
         }
         let layer_id = self.doc.stroke.as_ref().map(|s| s.layer_id).unwrap_or(0);
-        let (sp, spr) = self
-            .stabilizer
-            .filter(Vec2::new(point.x, point.y), point.pressure);
+        let (sp, spr) = match timestamp_ms {
+            Some(ts) => self
+                .stabilizer
+                .filter_at(Vec2::new(point.x, point.y), point.pressure, ts),
+            None => self
+                .stabilizer
+                .filter(Vec2::new(point.x, point.y), point.pressure),
+        };
         let tiles = self.doc.stroke_to_stylus(
             StrokePoint {
                 x: sp.x,
@@ -1542,17 +1568,59 @@ impl EngineState {
     }
 
     fn handle_stylus_batch(&mut self, action: u8, samples: Vec<StylusSample>, is_eraser_tip: bool) {
+        let timed: Vec<(StylusSample, Option<u64>)> =
+            samples.into_iter().map(|s| (s, None)).collect();
+        self.process_stylus_batch(action, timed, is_eraser_tip);
+    }
+
+    fn handle_stylus_batch_timed(
+        &mut self,
+        action: u8,
+        samples: Vec<TimedStylusSample>,
+        is_eraser_tip: bool,
+    ) {
+        if action == 0 {
+            self.stylus_last_ts_ms = None;
+        }
+        let mut last_real_ts = self.stylus_last_ts_ms;
+        let mut filtered: Vec<(StylusSample, Option<u64>)> = Vec::with_capacity(samples.len());
+        for t in samples {
+            if !t.sample.is_predicted {
+                if let Some(last) = last_real_ts {
+                    // Drop timestamp regressions and duplicate real samples.
+                    if t.timestamp_ms <= last {
+                        continue;
+                    }
+                }
+                last_real_ts = Some(t.timestamp_ms);
+            }
+            filtered.push((t.sample, Some(t.timestamp_ms)));
+        }
+        self.stylus_last_ts_ms = if action == 2 || action == 3 {
+            None
+        } else {
+            last_real_ts
+        };
+        self.process_stylus_batch(action, filtered, is_eraser_tip);
+    }
+
+    fn process_stylus_batch(
+        &mut self,
+        action: u8,
+        samples: Vec<(StylusSample, Option<u64>)>,
+        is_eraser_tip: bool,
+    ) {
         if action == 0 {
             self.begin_eraser_tip_override(is_eraser_tip);
         }
-        let has_real = samples.iter().any(|s| !s.is_predicted);
+        let has_real = samples.iter().any(|(s, _)| !s.is_predicted);
         if has_real && !self.predicted.is_empty() {
             self.predicted.clear();
             self.paint_dirty = true;
         }
         let mut last_raw: Option<(Vec2, f32, f32, f32)> = None;
         let mut predicted_samples: Vec<(StrokePoint, f32, f32)> = Vec::new();
-        for s in &samples {
+        for (s, ts) in &samples {
             let point = self.stylus_stroke_point(s);
             let screen_angle = android_orientation_to_screen_angle(s.orientation_rad);
             let canvas_angle =
@@ -1567,7 +1635,7 @@ impl EngineState {
                 continue;
             }
             last_raw = Some((Vec2::new(point.x, point.y), point.pressure, tilt, canvas_angle));
-            self.apply_stylus_real_sample(action, point, tilt, canvas_angle);
+            self.apply_stylus_real_sample(action, point, tilt, canvas_angle, *ts);
         }
         if action == 2 {
             self.finish_stylus_stroke(last_raw);
@@ -1658,7 +1726,7 @@ impl EngineState {
                 if self.doc.is_stroking() {
                     return;
                 }
-                self.begin_engine_stroke(point, 0.0, 0.0);
+                self.begin_engine_stroke(point, 0.0, 0.0, None);
             }
             1 => {
                 if !self.doc.is_stroking() {
@@ -2606,6 +2674,13 @@ impl EngineState {
             } => {
                 self.handle_stylus_batch(action, samples, is_eraser_tip);
             }
+            EngineCmd::StylusBatchTimed {
+                action,
+                samples,
+                is_eraser_tip,
+            } => {
+                self.handle_stylus_batch_timed(action, samples, is_eraser_tip);
+            }
             EngineCmd::Hover {
                 hovering,
                 x,
@@ -2998,6 +3073,13 @@ fn log_cmd(cmd: &EngineCmd) {
         EngineCmd::StylusBatch { action, samples, .. } => {
             log::info!("cmd StylusBatch action={} samples={}", action, samples.len());
         }
+        EngineCmd::StylusBatchTimed { action, samples, .. } => {
+            log::info!(
+                "cmd StylusBatchTimed action={} samples={}",
+                action,
+                samples.len()
+            );
+        }
         EngineCmd::Hover { hovering, .. } => {
             log::info!("cmd Hover hovering={}", hovering);
         }
@@ -3174,6 +3256,7 @@ fn render_thread_main(cmd_rx: Receiver<EngineCmd>, cmd_tx: Sender<EngineCmd>, co
         v07_active: false,
         v07_last_brush: None,
         v07_last_eraser: None,
+        stylus_last_ts_ms: None,
         blender_preset: BlenderPresetId::JustAddWater,
         blender_params: BlenderPresetId::JustAddWater.params(),
         blender_strength: 0.5,

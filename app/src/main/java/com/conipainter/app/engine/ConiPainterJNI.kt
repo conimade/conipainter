@@ -136,7 +136,7 @@ object ConiPainterJNI {
 
     /**
      * FR-501: batched historical + predicted stylus samples.
-     * packedSamples: 6 floats per sample [x, y, pressure, tilt, orientation, isPredicted].
+     * packedSamples: 7 floats per sample [x, y, pressure, tilt, orientation, isPredicted, timestampMs].
      */
     @JvmStatic external fun nativeOnStylusBatchEvent(
         action: Int,

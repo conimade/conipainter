@@ -675,3 +675,83 @@ fn viewport_screen_to_canvas_sample_rotation_and_azimuth() {
         assert!((t2.canvas_azimuth_rad - t.canvas_azimuth_rad).abs() < 1e-6);
     }
 }
+
+#[test]
+fn timed_packed_samples_drop_non_monotonic_and_duplicate_points() {
+    use crate::stylus::{parse_packed_timed_samples, TIMED_SAMPLE_STRIDE};
+    let mut p = Vec::new();
+    let mut push = |x: f32, ts: f32, predicted: bool| {
+        p.extend_from_slice(&[x, 10.0, 0.5, 0.0, 0.0, if predicted { 1.0 } else { 0.0 }, ts]);
+    };
+    push(1.0, 100.0, false);
+    push(2.0, 100.0, false); // duplicate -> drop
+    push(3.0, 90.0, false);  // regression -> drop
+    push(4.0, 108.0, false);
+    push(5.0, 108.0, true);  // predicted shares timestamp, keep
+    push(6.0, 116.0, false);
+    assert_eq!(p.len(), 6 * TIMED_SAMPLE_STRIDE);
+    let out = parse_packed_timed_samples(&p, 6);
+    assert_eq!(out.len(), 4);
+    assert_eq!(out[0].sample.screen_x, 1.0);
+    assert_eq!(out[1].sample.screen_x, 4.0);
+    assert_eq!(out[2].sample.screen_x, 5.0);
+    assert!(out[2].sample.is_predicted);
+    assert_eq!(out[3].sample.screen_x, 6.0);
+    assert_eq!(out[3].timestamp_ms, 116);
+}
+
+#[test]
+fn stabilizer_60hz_120hz_arc_and_taper_consistency() {
+    use crate::stabilizer::StrokeStabilizer;
+    use glam::Vec2;
+    use std::f32::consts::TAU;
+
+    let radius = 100.0f32;
+    let omega = TAU * 1.5; // rad/s
+    let point_at = |t_ms: f32| {
+        let a = omega * (t_ms / 1000.0);
+        Vec2::new(radius * a.cos(), radius * a.sin())
+    };
+    let run = |dt_ms: u32| -> (Vec<Vec2>, f32) {
+        let mut st = StrokeStabilizer::new();
+        st.set_level(1.0);
+        let mut t = 0u32;
+        let p0 = point_at(0.0);
+        st.begin_at(p0, 0.7, 0);
+        let mut samples = Vec::new();
+        while t < 480 {
+            t += dt_ms;
+            let p = st.filter_at(point_at(t as f32), 0.7 + 0.3 * (t as f32 / 480.0), t as u64);
+            samples.push(p);
+        }
+        let end = point_at(510.0);
+        let tail = st.finish(end, 1.0);
+        let mut prev = samples.last().map(|(p, _)| *p).unwrap_or(p0);
+        let mut taper_len = 0.0f32;
+        for (tp, _) in &tail {
+            taper_len += (*tp - prev).length();
+            prev = *tp;
+        }
+        (samples.into_iter().map(|(p, _)| p).collect(), taper_len)
+    };
+    let (p60, taper60) = run(16);
+    let (p120, taper120) = run(8);
+    assert_eq!(p60.len(), 30);
+    assert_eq!(p120.len(), 60);
+    let mut max_pos_diff = 0.0f32;
+    for (i, a) in p60.iter().enumerate() {
+        let b = p120[i * 2 + 1]; // 120Hz sample at same timestamp (16*(i+1))
+        max_pos_diff = max_pos_diff.max((*a - b).length());
+    }
+    assert!(
+        max_pos_diff < 1.0,
+        "60Hz vs 120Hz trajectory deviation {max_pos_diff}px"
+    );
+    assert!(
+        (taper60 - taper120).abs() < 1.0,
+        "taper length deviation {}px (60={}, 120={})",
+        (taper60 - taper120).abs(),
+        taper60,
+        taper120
+    );
+}
